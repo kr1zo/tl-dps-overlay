@@ -31,7 +31,7 @@ struct CasterKey
 	auto operator<=>(const CasterKey &) const = default;
 };
 
-// One attacker's contribution within the current combat.
+// One player's contribution within the current combat.
 struct CasterStat
 {
 	std::uint64_t damage = 0;
@@ -48,7 +48,7 @@ struct CasterStat
 // A player death during the current combat, used for the HP-bar timeline marker.
 struct DeathMark
 {
-	std::uint64_t entity_id = 0; // dead player's combat entity id (maps to a list rank)
+	CasterKey caster;			 // preserve the row's owner when the entity ID is reused
 	std::uint64_t target_hp = 0; // followed target's HP at the moment of death
 };
 
@@ -67,16 +67,16 @@ struct CombatSummary
 	// Visible only while the current connection can still extend this combat.
 	int reset_countdown = 0;
 	// Damage dealt to the target the meter follows: the denominator for each
-	// caster's share. Scoped to the current target, exactly like `casters`.
+	// caster's share. Scoped to the current target.
 	std::uint64_t total_damage = 0;
-	// Sum of healing dealt by the followed target's casters: the denominator
-	// for each caster's healing share, the healing mirror of total_damage.
+	// Sum of combat-wide healing dealt by the listed players: the denominator
+	// for each caster's healing share.
 	std::uint64_t total_healing = 0;
 	// Number of targets in the current combat roster. The overlay shows its
 	// cycle button only when there is more than one.
 	std::size_t target_count = 0;
-	// Damage and timing per (entity, character) identity for this target. The
-	// list swaps when the followed target changes so it shows who hit that mob.
+	// Attackers of this target plus every healer in the combat, keyed by identity.
+	// Players who never hit this target have zero damage and DPS.
 	std::map<CasterKey, CasterStat> casters;
 	// Resolved names per row. Unnamed rows display their entity ID.
 	std::map<CasterKey, std::string> caster_names;
@@ -127,6 +127,7 @@ private:
 	// still in the roster, otherwise the auto target (last-hit hold).
 	std::uint64_t shown_target() const;
 	void reset_combat(double seconds);
+	CasterKey caster_key(std::uint64_t entity_id) const;
 	void remember_name(std::uint64_t char_id, std::string name);
 	void remember_entity(std::uint64_t entity_id, std::uint64_t char_id);
 	void remember_player(std::uint64_t entity_id);
@@ -140,8 +141,9 @@ private:
 	void stop_caster(std::uint64_t entity_id);
 	void stop_all_casters();
 	void finish_target(std::uint64_t entity_id);
-	// Records a player death on every target that entity hit, so the marker shows
-	// on whichever target is displayed.
+	// Matches the summary's roster: this target's attackers plus combat-wide healers.
+	bool is_listed_caster(const CasterKey &caster, const std::map<CasterKey, CasterStat> &damage_casters) const;
+	// Records a death on every target whose list includes this player.
 	void record_death(std::uint64_t entity_id);
 	// Shared accumulation for direct and periodic hits: extends the
 	// combat window and adds `damage` to the (caster, target) pair.
@@ -149,8 +151,8 @@ private:
 
 	// Adds `amount` to the caster's combat-wide healing total, skipping self-heals
 	// (caster == target). Healing is target-independent, so it never extends the
-	// combat window or the target's caster list; the summary attaches it to
-	// whichever caster appears there.
+	// combat window or the target's damage rows; the summary includes healers
+	// even when they have not dealt damage to the displayed target.
 	void apply_heal(std::uint64_t caster_id, std::uint64_t target_id, std::uint64_t amount, double seconds);
 
 	// In-memory directory scoped to one captured TCP connection.

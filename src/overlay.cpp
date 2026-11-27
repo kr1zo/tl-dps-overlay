@@ -827,14 +827,11 @@ void draw_contributions(Graphics &g, const FontFamily *family, const CasterStat 
 	draw_bar_glint(g, damage_bar, damage_fraction, glint_phase);
 	const Color damage_text = lighten(player_color, DAMAGE_TEXT_LIGHTEN);
 	const float value_width = (BAR_W - DAMAGE_PERCENT_W) * 0.5f;
-	const RectF damage_label(BAR_X + BAR_LABEL_INSET, row_y, value_width - 2.0f * BAR_LABEL_INSET, BAR_LABEL_H);
-	const RectF percent_label(BAR_X + value_width + BAR_LABEL_INSET, row_y, DAMAGE_PERCENT_W - 2.0f * BAR_LABEL_INSET, BAR_LABEL_H);
+	const RectF percent_label(BAR_X + BAR_LABEL_INSET, row_y, DAMAGE_PERCENT_W - 2.0f * BAR_LABEL_INSET, BAR_LABEL_H);
+	const RectF damage_label(BAR_X + DAMAGE_PERCENT_W + BAR_LABEL_INSET, row_y, value_width - 2.0f * BAR_LABEL_INSET, BAR_LABEL_H);
 	const RectF healing_label(BAR_X + value_width + DAMAGE_PERCENT_W + BAR_LABEL_INSET, row_y, value_width - 2.0f * BAR_LABEL_INSET, BAR_LABEL_H);
 
-	if (stat.damage > 0)
-	{
-		numbers.draw(g, compact_value(stat.damage), family, damage_text, damage_label, StringAlignmentNear);
-	}
+	numbers.draw(g, compact_value(stat.damage), family, damage_text, damage_label, StringAlignmentNear);
 
 	const std::wstring damage_percentage = std::to_wstring(std::lround(damage_fraction * 100.0f)) + L'%';
 	numbers.draw(g, damage_percentage, family, damage_text, percent_label, StringAlignmentNear, DAMAGE_PERCENT_SIZE);
@@ -867,7 +864,7 @@ std::wstring utf8_to_wide(const std::string &text)
 	return result;
 }
 
-std::wstring overlay_message(const std::wstring &body, bool include_periodic_damage, CaptureMode mode, const std::string &recording, bool large_scale)
+std::wstring overlay_message(const std::wstring &body, bool show_dot_warning, CaptureMode mode, const std::string &recording, bool large_scale)
 {
 	std::wstring message;
 	const auto append = [&](std::wstring_view text) {
@@ -884,8 +881,8 @@ std::wstring overlay_message(const std::wstring &body, bool include_periodic_dam
 		message += text;
 	};
 
-	// Mode notices are derived every frame, independently of transient errors.
-	if (include_periodic_damage)
+	// Mode notices are rebuilt every frame from the current view.
+	if (show_dot_warning)
 	{
 		append(L"Доты других игроков не учитываются.");
 	}
@@ -2632,9 +2629,9 @@ void Overlay::render_frame()
 		return summary.caster_names.contains(caster);
 	});
 	const std::wstring body = names_missing
-								  ? L"Имена игроков неизвестны.\nВступите в группу или перезайдите в подземелье."
+								  ? L"Имена и оружие игроков неизвестны.\nВступите в группу или перезайдите в подземелье."
 								  : utf8_to_wide(error);
-	const std::wstring message = overlay_message(body, include_periodic_damage, mode.load(std::memory_order_relaxed), recording, candidates > 12);
+	const std::wstring message = overlay_message(body, include_periodic_damage && candidates >= 2, mode.load(std::memory_order_relaxed), recording, candidates > 12);
 
 	int message_height = 0;
 
@@ -2663,18 +2660,18 @@ void Overlay::render_frame()
 
 	if (has_death_row)
 	{
-		std::map<std::uint64_t, int> rank_by_entity;
+		std::map<CasterKey, int> rank_by_caster;
 
 		for (int rank = 1; rank <= players; ++rank)
 		{
-			rank_by_entity.try_emplace(order[rank - 1].entity_id, rank);
+			rank_by_caster.try_emplace(order[rank - 1], rank);
 		}
 
 		for (const auto &mark : summary.death_marks)
 		{
-			const auto found = rank_by_entity.find(mark.entity_id);
+			const auto found = rank_by_caster.find(mark.caster);
 
-			if (found == rank_by_entity.end())
+			if (found == rank_by_caster.end())
 			{
 				continue;
 			}

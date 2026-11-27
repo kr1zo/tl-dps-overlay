@@ -29,6 +29,13 @@ void Decoder::reset_combat(double seconds)
 	pinned_target = 0;
 }
 
+CasterKey Decoder::caster_key(std::uint64_t entity_id) const
+{
+	const auto character = entity_to_char.find(entity_id);
+
+	return {entity_id, character == entity_to_char.end() ? 0 : character->second};
+}
+
 void Decoder::remember_name(std::uint64_t char_id, std::string name)
 {
 	if (char_id == 0 || name.empty())
@@ -99,6 +106,20 @@ void Decoder::remember_entity(std::uint64_t entity_id, std::uint64_t char_id)
 	// binding for that row even when the world reuses its old entity ID.
 	for (auto &[id, target] : targets)
 	{
+		for (auto &mark : target.deaths)
+		{
+			if (mark.caster == CasterKey{entity_id, 0})
+			{
+				mark.caster.char_id = char_id;
+			}
+		}
+
+		// If identified and unidentified rows merge, retain their earliest death.
+		std::set<CasterKey> death_casters;
+		std::erase_if(target.deaths, [&](const auto &mark) {
+			return !death_casters.insert(mark.caster).second;
+		});
+
 		for (auto &[key, stat] : target.casters)
 		{
 			if (key.entity_id == entity_id && key.char_id && key.char_id != char_id)
@@ -476,11 +497,20 @@ void Decoder::onMessage(std::uint16_t opcode, std::span<const std::uint8_t> body
 	// A killing blow (field 7) against a tracked player marks that player's death
 	// on the followed target's HP bar. Falling reports the player as both source
 	// and target, so this must precede the self-damage filter.
-	if (event->killed && (entity_to_char.contains(event->target_id) || player_entities.contains(event->target_id) || event->target_id == login_entity_id))
+	if (event->killed)
 	{
-		stop_caster(event->target_id);
-		record_death(event->target_id);
-		return;
+		const auto caster = caster_key(event->target_id);
+		// An NPC may have reused the entity ID of a historical player row.
+		const bool listed = !npc_entities.contains(event->target_id) && std::any_of(targets.begin(), targets.end(), [&](const auto &target) {
+			return is_listed_caster(caster, target.second.casters);
+		});
+
+		if (listed || entity_to_char.contains(event->target_id) || player_entities.contains(event->target_id) || event->target_id == login_entity_id)
+		{
+			stop_caster(event->target_id);
+			record_death(event->target_id);
+			return;
+		}
 	}
 
 	// A destructible world object (e.g. a buff table) drains its own HP as a
@@ -549,8 +579,7 @@ void Decoder::apply_damage(std::uint64_t caster_id, std::uint64_t target_id, std
 		throw std::runtime_error("Переполнен счётчик урона по цели.");
 	}
 
-	const auto character = entity_to_char.find(caster_id);
-	const CasterKey key{caster_id, character == entity_to_char.end() ? 0 : character->second};
+	const auto key = caster_key(caster_id);
 
 	if (target.casters.size() >= 256 && !target.casters.contains(key))
 	{
@@ -626,8 +655,7 @@ void Decoder::apply_heal(std::uint64_t caster_id, std::uint64_t target_id, std::
 		return;
 	}
 
-	const auto character = entity_to_char.find(caster_id);
-	const CasterKey key{caster_id, character == entity_to_char.end() ? 0 : character->second};
+	const auto key = caster_key(caster_id);
 
 	// Healing can arrive before a caster's first hit, outside the damage-row limits.
 	if (caster_healing.size() >= MAX_HEALING_CASTERS && !caster_healing.contains(key))
@@ -740,6 +768,9 @@ void Decoder::remember_npc(std::uint64_t entity_id)
 	for (auto target = targets.begin(); target != targets.end();)
 	{
 		auto &value = target->second;
+		std::erase_if(value.deaths, [&](const auto &mark) {
+			return mark.caster == CasterKey{entity_id, 0};
+		});
 
 		for (auto &[key, stat] : value.casters)
 		{
@@ -872,35 +903,32 @@ void Decoder::stop_all_casters()
 	}
 }
 
+bool Decoder::is_listed_caster(const CasterKey &caster, const std::map<CasterKey, CasterStat> &damage_casters) const
+{
+	return damage_casters.contains(caster) || (caster_healing.contains(caster) && (caster.char_id || !npc_entities.contains(caster.entity_id)));
+}
+
 void Decoder::record_death(std::uint64_t entity_id)
 {
-	// Record the death on every target this entity hit, so the marker appears on
-	// whichever target is displayed. Each target stores its own HP at death time.
+	// Each target whose roster includes this player stores its own HP at death time.
 	// A death can be announced twice (0x6f52 plus a 0x4a7f killing blow), so keep
-	// one marker per entity per target.
+	// one marker per player identity per target.
+	const auto caster = caster_key(entity_id);
+
 	for (auto &[target_id, target] : targets)
 	{
-		if (!target.has_hp)
-		{
-			continue;
-		}
-
-		const bool is_caster = std::any_of(target.casters.begin(), target.casters.end(), [&](const auto &entry) {
-			return entry.first.entity_id == entity_id;
-		});
-
-		if (!is_caster)
+		if (!target.has_hp || !is_listed_caster(caster, target.casters))
 		{
 			continue;
 		}
 
 		const bool exists = std::any_of(target.deaths.begin(), target.deaths.end(), [&](const auto &mark) {
-			return mark.entity_id == entity_id;
+			return mark.caster == caster;
 		});
 
 		if (!exists)
 		{
-			target.deaths.push_back({entity_id, target.hp});
+			target.deaths.push_back({caster, target.hp});
 		}
 	}
 }
@@ -1041,7 +1069,21 @@ CombatSummary Decoder::summary(double seconds, bool receiving) const
 
 	if (current != targets.end())
 	{
-		for (const auto &[key, stat] : current->second.casters)
+		result.casters = current->second.casters;
+
+		// Healing belongs to the whole combat, including players who never hit this target.
+		for (const auto &[key, healing] : caster_healing)
+		{
+			// Keep historical player identities even if an NPC later reuses their entity ID.
+			if (!key.char_id && npc_entities.contains(key.entity_id))
+			{
+				continue;
+			}
+
+			result.casters[key].healing = healing;
+		}
+
+		for (auto &[key, view] : result.casters)
 		{
 			if (const auto name = char_to_name.find(key.char_id); name != char_to_name.end())
 			{
@@ -1050,23 +1092,16 @@ CombatSummary Decoder::summary(double seconds, bool receiving) const
 
 			const auto weapons = char_to_weapons.find(key.char_id);
 			result.caster_weapons.emplace(key, weapons == char_to_weapons.end() ? WeaponPair{} : weapons->second);
-			CasterStat view = stat;
 
 			// DPS = damage over active time on this target up to this caster's last hit
 			// (idle gaps excluded), so it freezes when they stop hitting.
 			// A one-second minimum gives an isolated opening hit a defined DPS
 			// and avoids spikes when several hits share a capture timestamp.
-			view.dps = static_cast<double>(stat.damage) / std::max(1.0, stat.active_seconds);
+			view.dps = static_cast<double>(view.damage) / std::max(1.0, view.active_seconds);
 
 			// A death/zone-leave stop greys the row right away; the time-based
 			// window remains the fallback for a caster that simply stops hitting.
-			view.stale = !receiving || stat.stopped || seconds - stat.last_hit >= STALE_SECONDS;
-
-			// Historical rows must keep the healing of their original character.
-			if (const auto heal = caster_healing.find(key); heal != caster_healing.end())
-			{
-				view.healing = heal->second;
-			}
+			view.stale = !receiving || view.stopped || view.damage == 0 || seconds - view.last_hit >= STALE_SECONDS;
 
 			// Healing-share denominator: the sum of every listed caster's healing.
 			// Saturating guard only matters if every row somehow hit uint64 max.
@@ -1077,8 +1112,6 @@ CombatSummary Decoder::summary(double seconds, bool receiving) const
 			{
 				result.total_healing += view.healing;
 			}
-
-			result.casters.emplace(key, view);
 		}
 	}
 

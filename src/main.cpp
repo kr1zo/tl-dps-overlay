@@ -9,6 +9,7 @@
 #include "packet.h"
 #include "capture.h"
 #include "decode.h"
+#include "discovery.h"
 #include "firewall.h"
 #include "framing.h"
 #include "npcap.h"
@@ -18,7 +19,6 @@
 
 #include <algorithm>
 #include <array>
-#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -26,6 +26,8 @@
 #include <cwchar>
 #include <exception>
 #include <filesystem>
+#include <map>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -35,9 +37,10 @@
 namespace
 {
 using Clock = std::chrono::steady_clock;
-constexpr unsigned DEFAULT_PORT = 11000;
+constexpr std::uint16_t PREFERRED_GAME_PORT = 11000;
 constexpr auto REPAINT_EVERY = std::chrono::milliseconds(100);
 constexpr auto CAPTURE_TIMEOUT = std::chrono::seconds(10);
+using dps::BufferedPacket;
 
 // Missing packets, rather than Windows-only rules, determine capture failure.
 constexpr char RAW_NO_TRAFFIC_MESSAGE[] = "Нет данных от игры.\nПроверьте настройки брандмауэра.";
@@ -177,22 +180,8 @@ struct RawSocketSource final: dps::PacketSource
 	}
 };
 
-unsigned number(std::string_view text, unsigned maximum)
-{
-	unsigned result = 0;
-	const auto parsed = std::from_chars(text.data(), text.data() + text.size(), result);
-
-	if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() || result == 0 || result > maximum)
-	{
-		throw std::runtime_error("Некорректное число: " + std::string(text));
-	}
-
-	return result;
-}
-
 struct Options
 {
-	unsigned port = DEFAULT_PORT;
 	std::filesystem::path messages;
 	std::filesystem::path raw;
 };
@@ -205,15 +194,7 @@ Options parse_options(int argc, char **argv)
 	{
 		const std::string_view arg = argv[i];
 
-		if (arg == "--port")
-		{
-			if (i + 1 == argc)
-			{
-				throw std::runtime_error("Укажите номер порта после --port.");
-			}
-
-			options.port = number(argv[++i], 65535);
-		} else if (arg == "--log" || arg == "--raw")
+		if (arg == "--log" || arg == "--raw")
 		{
 			if (i + 1 == argc || !argv[i + 1][0])
 			{
@@ -225,7 +206,7 @@ Options parse_options(int argc, char **argv)
 			*target = std::u8string(utf8.begin(), utf8.end());
 		} else
 		{
-			throw std::runtime_error("Неизвестный параметр: " + std::string(arg) + ".\nДоступны: --port N, --log FILE.log, --raw FILE.pcap.");
+			throw std::runtime_error("Неизвестный параметр: " + std::string(arg) + ".\nДоступны: --log FILE.log, --raw FILE.pcap.");
 		}
 	}
 
@@ -759,12 +740,14 @@ dps::Connection make_endpoint(const MIB_TCPROW_OWNER_PID &row)
 	endpoint.local_port = ntohs(static_cast<u_short>(row.dwLocalPort));
 	endpoint.remote_port = ntohs(static_cast<u_short>(row.dwRemotePort));
 
-	if (endpoint.local[0] == 127 || endpoint.remote[0] == 127)
-	{
-		throw std::runtime_error("Захват через loopback не поддерживается.");
-	}
-
 	return endpoint;
+}
+
+bool loopback_connection(const MIB_TCPROW_OWNER_PID &row)
+{
+	const auto endpoint = make_endpoint(row);
+
+	return endpoint.local[0] == 127 && endpoint.remote[0] == 127;
 }
 
 // Enables inbound capture of `row` on an already-created raw socket.
@@ -814,6 +797,128 @@ void disable_capture(SOCKET socket_value)
 	}
 }
 
+// Only discovery polls multiple interfaces; normal decoding keeps one source.
+class DiscoverySources final: public dps::PacketSource
+{
+public:
+	DiscoverySources(const std::vector<MIB_TCPROW_OWNER_PID> &rows, dps::CaptureMode mode, MessageLog &log)
+		: messages(log)
+	{
+		if (rows.empty() || rows.size() > dps::ConnectionDiscovery::MAX_CONNECTIONS)
+		{
+			throw std::runtime_error("Не удалось открыть источники поиска: недопустимое число соединений.");
+		}
+
+		std::map<dps::Address, std::vector<MIB_TCPROW_OWNER_PID>> interfaces;
+
+		for (const auto &row : rows)
+		{
+			interfaces[make_endpoint(row).local].push_back(row);
+		}
+
+		std::exception_ptr first_error;
+
+		for (const auto &[local, candidates] : interfaces)
+		{
+			try
+			{
+				Group group;
+				group.local = local;
+
+				if (mode == dps::CaptureMode::RawSocket)
+				{
+					group.socket = std::make_unique<Socket>();
+					enable_raw_capture(group.socket->value, candidates.front());
+					group.source = std::make_unique<RawSocketSource>(group.socket->value);
+				} else
+				{
+					std::vector<dps::Connection> endpoints;
+
+					for (const auto &row : candidates)
+					{
+						endpoints.push_back(make_endpoint(row));
+					}
+
+					group.source = dps::openNpcap(endpoints);
+				}
+
+				groups.push_back(std::move(group));
+			} catch (const std::exception &error)
+			{
+				if (!first_error)
+				{
+					first_error = std::current_exception();
+				}
+
+				messages.captureEvent("candidate error", error.what());
+			}
+		}
+
+		if (groups.empty())
+		{
+			std::rethrow_exception(first_error);
+		}
+	}
+
+	std::size_t receive(std::span<std::uint8_t> buffer) override
+	{
+		const auto index = next;
+		next = (next + 1) % groups.size();
+		last_source = nullptr;
+
+		try
+		{
+			const auto length = groups[index].source->receive(buffer);
+			last_source = groups[index].source.get();
+
+			return length;
+		} catch (const std::exception &error)
+		{
+			messages.captureEvent("candidate error", error.what());
+			groups.erase(groups.begin() + index);
+			next = 0;
+
+			if (groups.empty())
+			{
+				throw;
+			}
+
+			return 0;
+		}
+	}
+
+	std::optional<std::chrono::system_clock::time_point> captureTimestamp() const override
+	{
+		return last_source ? last_source->captureTimestamp() : std::nullopt;
+	}
+
+	void select(const dps::Address &local)
+	{
+		std::erase_if(groups, [&](const auto &group) {
+			return group.local != local;
+		});
+		next = 0;
+		last_source = nullptr;
+
+		if (groups.empty())
+		{
+			throw std::runtime_error("Сетевой интерфейс выбранного игрового потока недоступен.");
+		}
+	}
+
+private:
+	struct Group
+	{
+		dps::Address local;
+		std::unique_ptr<Socket> socket;
+		std::unique_ptr<dps::PacketSource> source;
+	};
+	MessageLog &messages;
+	std::vector<Group> groups;
+	std::size_t next = 0;
+	dps::PacketSource *last_source = nullptr;
+};
+
 double elapsed(Clock::time_point start)
 {
 	return std::chrono::duration<double>(Clock::now() - start).count();
@@ -854,7 +959,57 @@ enum class CaptureResult
 	DISCONNECTED,
 };
 
-CaptureResult decode_connection(dps::PacketSource &source, const dps::Connection &endpoint, dps::CaptureMode mode, Clock::time_point start, CaptureSession &session, dps::Overlay &overlay, dps::CombatSummary &previous, MessageLog &messages, RawPacketLog &raw)
+std::optional<dps::DetectedConnection> discover_connection(dps::PacketSource &source, const std::vector<MIB_TCPROW_OWNER_PID> &rows, dps::CaptureMode mode, Clock::time_point start, dps::Overlay &overlay, dps::CombatSummary &previous)
+{
+	std::vector<dps::Connection> endpoints;
+
+	for (const auto &row : rows)
+	{
+		endpoints.push_back(make_endpoint(row));
+	}
+
+	dps::ConnectionDiscovery discovery(endpoints);
+	std::array<std::uint8_t, 65535> buffer{};
+	const auto deadline = Clock::now() + CAPTURE_TIMEOUT;
+	auto next_repaint = Clock::now();
+
+	while (!overlay.closed() && overlay.captureMode() == mode)
+	{
+		const auto length = source.receive(buffer);
+		const auto timestamp = source.captureTimestamp().value_or(std::chrono::system_clock::now());
+
+		if (length)
+		{
+			if (auto detected = discovery.feed(std::span(buffer).first(length), elapsed(start), timestamp))
+			{
+				return detected;
+			}
+		}
+
+		const auto now = Clock::now();
+
+		if (now >= deadline)
+		{
+			throw std::runtime_error("Не удалось распознать игровой поток.\nВозможно, ускоритель или VPN несовместим с выбранным режимом захвата.");
+		}
+
+		if (now >= next_repaint)
+		{
+			if (overlay.consumeReset())
+			{
+				previous = {};
+				discovery.clear();
+			}
+
+			overlay.update(previous);
+			next_repaint = now + REPAINT_EVERY;
+		}
+	}
+
+	return std::nullopt;
+}
+
+CaptureResult decode_connection(dps::PacketSource &source, const dps::Connection &endpoint, dps::CaptureMode mode, Clock::time_point start, CaptureSession &session, dps::Overlay &overlay, dps::CombatSummary &previous, MessageLog &messages, RawPacketLog &raw, std::vector<BufferedPacket> buffered = {})
 {
 	auto &decoder = session.decoder;
 	auto &stream = session.stream;
@@ -864,10 +1019,12 @@ CaptureResult decode_connection(dps::PacketSource &source, const dps::Connection
 	auto next_repaint = start;
 	auto next_connection_check = start;
 	auto last_packet = Clock::now();
+	const auto decode_deadline = last_packet + CAPTURE_TIMEOUT;
 	bool captured = false;
 	bool decoded = false;
 	std::vector<std::uint8_t> chunk;
 	std::vector<dps::Frame> out;
+	std::size_t buffered_next = 0;
 
 	while (!overlay.closed())
 	{
@@ -878,8 +1035,21 @@ CaptureResult decode_connection(dps::PacketSource &source, const dps::Connection
 			return CaptureResult::RETRY;
 		}
 
-		const std::size_t length = source.receive(buffer);
-		const auto captured_at = length ? source.captureTimestamp() : std::nullopt;
+		std::size_t length = 0;
+		std::optional<std::chrono::system_clock::time_point> captured_at;
+
+		if (buffered_next < buffered.size())
+		{
+			const auto &saved = buffered[buffered_next++];
+			length = saved.bytes.size();
+			std::copy(saved.bytes.begin(), saved.bytes.end(), buffer.begin());
+			captured_at = saved.timestamp;
+		} else
+		{
+			buffered.clear();
+			length = source.receive(buffer);
+			captured_at = length ? source.captureTimestamp() : std::nullopt;
+		}
 		const double packet_seconds = length ? session.packetSeconds(captured_at, start) : elapsed(start);
 
 		if (length != 0)
@@ -983,6 +1153,11 @@ CaptureResult decode_connection(dps::PacketSource &source, const dps::Connection
 		const auto now = Clock::now();
 		stream.tick(packet_seconds);
 
+		if (captured && !decoded && now >= decode_deadline)
+		{
+			throw std::runtime_error("Пакеты игры получены, но игровой протокол не распознан.\nВозможно, ускоритель или VPN несовместим с выбранным режимом захвата.");
+		}
+
 		if (now - last_packet >= CAPTURE_TIMEOUT)
 		{
 			return captured ? CaptureResult::RETRY : CaptureResult::NO_TRAFFIC;
@@ -1055,6 +1230,7 @@ int run(const Options &options, dps::Overlay &overlay)
 	}
 
 	dps::CaptureMode active_mode = overlay.captureMode();
+	std::optional<Clock::time_point> missing_connection_since;
 
 	// Configure Windows directly, but let incoming packets decide whether capture works.
 	if (active_mode == dps::CaptureMode::RawSocket)
@@ -1097,41 +1273,94 @@ int run(const Options &options, dps::Overlay &overlay)
 		try
 		{
 			const DWORD pid = game_pid();
-			auto rows = pid ? connections(pid) : std::vector<MIB_TCPROW_OWNER_PID>{};
-			std::erase_if(rows, [&](const auto &row) {
-				return ntohs(static_cast<u_short>(row.dwRemotePort)) != options.port;
-			});
+			const auto all_rows = pid ? connections(pid) : std::vector<MIB_TCPROW_OWNER_PID>{};
 
-			if (session && std::none_of(rows.begin(), rows.end(), [&](const auto &row) {
+			if (session && std::none_of(all_rows.begin(), all_rows.end(), [&](const auto &row) {
 				return same_connection(session->row, row);
 			}))
 			{
 				session.reset();
 			}
 
-			if (rows.size() == 1)
+			auto rows = all_rows;
+			bool discover = false;
+
+			if (session)
 			{
-				if (!session)
+				rows = {session->row};
+			} else
+			{
+				std::erase_if(rows, [](const auto &row) {
+					return ntohs(static_cast<u_short>(row.dwRemotePort)) != PREFERRED_GAME_PORT;
+				});
+				discover = rows.size() != 1;
+
+				if (discover)
+				{
+					rows = all_rows;
+				}
+			}
+
+			if (rows.empty() && pid)
+			{
+				const auto now = Clock::now();
+
+				if (!missing_connection_since)
+				{
+					missing_connection_since = now;
+				}
+
+				if (now - *missing_connection_since >= CAPTURE_TIMEOUT)
+				{
+					overlay.showError("Игровое соединение не найдено.\nДождитесь входа в мир.\nЕсли включён ускоритель или VPN, попробуйте отключить его.");
+				}
+			} else
+			{
+				missing_connection_since.reset();
+			}
+
+			if (discover && rows.size() > dps::ConnectionDiscovery::MAX_CONNECTIONS)
+			{
+				throw std::runtime_error("Найдено слишком много подключений игры.\nНе удалось однозначно выбрать игровой поток.");
+			}
+
+			if (!rows.empty())
+			{
+				if (!session && !discover)
 				{
 					session.emplace();
 					session->row = rows.front();
 				}
 
-				const dps::Connection endpoint = make_endpoint(session->row);
+				if (!session)
+				{
+					DiscoverySources source(rows, active_mode, messages);
+					messages.captureEvent("begin", active_mode == dps::CaptureMode::RawSocket ? "raw socket" : "npcap");
+					CaptureSession detected_session;
+					auto detected = discover_connection(source, rows, active_mode, start, overlay, last_summary);
 
-				if (active_mode == dps::CaptureMode::RawSocket)
+					if (detected)
+					{
+						detected_session.row = rows[detected->index];
+						session = std::move(detected_session);
+						const auto endpoint = make_endpoint(session->row);
+						source.select(endpoint.local);
+						messages.captureEvent("detected", "Game protocol confirmed: remote TCP port " + std::to_string(endpoint.remote_port) + ", local port " + std::to_string(endpoint.local_port));
+						result = decode_connection(source, endpoint, active_mode, start, *session, overlay, last_summary, messages, raw, std::move(detected->packets));
+					}
+				} else if (active_mode == dps::CaptureMode::RawSocket)
 				{
 					Socket socket;
 					enable_raw_capture(socket.value, session->row);
 					RawSocketSource source(socket.value);
 					messages.captureEvent("begin", "raw socket");
-					result = decode_connection(source, endpoint, active_mode, start, *session, overlay, last_summary, messages, raw);
+					result = decode_connection(source, make_endpoint(session->row), active_mode, start, *session, overlay, last_summary, messages, raw);
 					disable_capture(socket.value);
 				} else
 				{
-					auto source = dps::openNpcap(endpoint);
+					auto source = dps::openNpcap(make_endpoint(session->row));
 					messages.captureEvent("begin", "npcap");
-					result = decode_connection(*source, endpoint, active_mode, start, *session, overlay, last_summary, messages, raw);
+					result = decode_connection(*source, make_endpoint(session->row), active_mode, start, *session, overlay, last_summary, messages, raw);
 				}
 
 				const auto end_reason = result == CaptureResult::DISCONNECTED ? "connection closed" : overlay.closed() ? "overlay closed"
@@ -1143,6 +1372,13 @@ int run(const Options &options, dps::Overlay &overlay)
 					if (active_mode == dps::CaptureMode::RawSocket)
 					{
 						configure_raw_firewall();
+					}
+
+					if (session && loopback_connection(session->row))
+					{
+						overlay.showError("Нет данных от локального прокси игры.\nПроверьте подключение в ускорителе или смените режим захвата.");
+					} else if (active_mode == dps::CaptureMode::RawSocket)
+					{
 						overlay.showError(RAW_NO_TRAFFIC_MESSAGE);
 					} else
 					{

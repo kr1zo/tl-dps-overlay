@@ -20,8 +20,10 @@ add_library(decoder
 	src/stream.cpp
 	src/framing.cpp
 	src/protocol.cpp
+	src/discovery.cpp
 	src/decode.cpp)
 target_include_directories(decoder PUBLIC src)
+target_link_libraries(decoder PUBLIC packet)
 
 add_executable(tl-dps-overlay WIN32 src/main.cpp src/overlay.cpp src/firewall.cpp src/npcap.cpp resources/resources.rc)
 target_include_directories(tl-dps-overlay PRIVATE resources)

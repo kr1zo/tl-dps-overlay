@@ -174,32 +174,45 @@ std::string format_address(const Address &address)
 	return std::format("{}.{}.{}.{}", address[0], address[1], address[2], address[3]);
 }
 
-std::string capture_filter(const Connection &endpoint, int data_link)
+std::string capture_filter(std::span<const Connection> endpoints, int data_link)
 {
 	// Non-initial fragments have no TCP ports. Keep the address pair so --raw
 	// can still record them, while parseInbound keeps them out of TCP reassembly.
-	const std::string ip = std::format(
-		"ip and src host {} and dst host {} and ip proto 6 and "
-		"((ip[6:2] & 0x1fff != 0) or (tcp src port {} and tcp dst port {}))",
-		format_address(endpoint.remote),
-		format_address(endpoint.local),
-		endpoint.remote_port,
-		endpoint.local_port);
+	std::string ip;
+
+	for (const auto &endpoint : endpoints)
+	{
+		if (!ip.empty())
+		{
+			ip += " or ";
+		}
+
+		ip += std::format(
+			"(ip and src host {} and dst host {} and ip proto 6 and "
+			"((ip[6:2] & 0x1fff != 0) or (tcp src port {} and tcp dst port {})))",
+			format_address(endpoint.remote),
+			format_address(endpoint.local),
+			endpoint.remote_port,
+			endpoint.local_port);
+	}
+
+	ip = '(' + ip + ')';
 
 	if (data_link == DLT_EN10MB)
 	{
 		// Each vlan term advances subsequent offsets by four bytes. Check the
 		// untagged, single-tagged and double-tagged tuples in that order. Leave
 		// deeper stacks to the application to retain support for arbitrary nesting.
+		// Apply offsets to the whole endpoint union, not separately per connection.
 		return std::format("{0} or (vlan and ({0} or (vlan and ({0} or vlan))))", ip);
 	}
 
 	return ip;
 }
 
-void install_capture_filter(const Wpcap &lib, pcap_t *handle, const Connection &endpoint, int data_link)
+void install_capture_filter(const Wpcap &lib, pcap_t *handle, std::span<const Connection> endpoints, int data_link)
 {
-	const auto filter = capture_filter(endpoint, data_link);
+	const auto filter = capture_filter(endpoints, data_link);
 	BpfProgram program{};
 
 	if (lib.compile(handle, &program, filter.c_str(), 1, PCAP_NETMASK_UNKNOWN) != 0)
@@ -333,6 +346,26 @@ bool npcapAvailable()
 
 std::unique_ptr<PacketSource> openNpcap(const Connection &endpoint)
 {
+	return openNpcap(std::span(&endpoint, 1));
+}
+
+std::unique_ptr<PacketSource> openNpcap(std::span<const Connection> endpoints)
+{
+	if (endpoints.empty())
+	{
+		throw std::runtime_error("Нет соединений для захвата Npcap.");
+	}
+
+	const auto &endpoint = endpoints.front();
+
+	for (const auto &candidate : endpoints)
+	{
+		if (candidate.local != endpoint.local)
+		{
+			throw std::runtime_error("Соединения захвата относятся к разным интерфейсам.");
+		}
+	}
+
 	const Wpcap &lib = wpcap();
 
 	char error[PCAP_ERRBUF_SIZE]{};
@@ -351,6 +384,13 @@ std::unique_ptr<PacketSource> openNpcap(const Connection &endpoint)
 
 	for (PcapIf *device = devices; device; device = device->next)
 	{
+		// Npcap's loopback device has no ordinary IPv4 adapter address.
+		if (endpoint.local[0] == 127 && device->name && std::strcmp(device->name, "\\Device\\NPF_Loopback") == 0)
+		{
+			device_name = device->name;
+			break;
+		}
+
 		for (PcapAddr *address = device->addresses; address; address = address->next)
 		{
 			if (address->addr && address->addr->sa_family == AF_INET)
@@ -402,7 +442,7 @@ std::unique_ptr<PacketSource> openNpcap(const Connection &endpoint)
 	require(lib.activate(handle.get()), "Не удалось запустить захват Npcap.");
 
 	const int data_link = lib.data_link(handle.get());
-	install_capture_filter(lib, handle.get(), endpoint, data_link);
+	install_capture_filter(lib, handle.get(), endpoints, data_link);
 	return std::make_unique<NpcapSource>(std::move(handle), data_link);
 }
 

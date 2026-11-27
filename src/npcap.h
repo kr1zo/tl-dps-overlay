@@ -33,6 +33,9 @@ private:
 // matches the connection.
 std::unique_ptr<PacketSource> openNpcap(const Connection &endpoint);
 
+// Discovery is restricted to known connections of the game on the same interface.
+std::unique_ptr<PacketSource> openNpcap(std::span<const Connection> endpoints);
+
 // True when wpcap.dll loads and exposes every required export, without opening a
 // capture. Used at startup to auto-fallback to the raw socket when Npcap is absent.
 bool npcapAvailable();
