@@ -1,0 +1,633 @@
+#include "protocol.h"
+
+#include <limits>
+#include <vector>
+
+namespace dps
+{
+namespace
+{
+
+std::uint64_t halve(std::uint64_t value)
+{
+	return value / 2;
+}
+
+std::uint64_t effect_owner(const ProtoField &effect)
+{
+	std::vector<ProtoField> fields;
+
+	if (effect.wire != 2 || !parseProtobuf(effect.bytes, fields))
+	{
+		return 0;
+	}
+
+	const auto *owner = findField(fields, EFFECT_OWNER_FIELD);
+
+	return owner && owner->wire == 0 ? owner->varint : 0;
+}
+
+// Rejects binary garbage so a coincidental field signature never stores a bogus
+// name: the bytes must be valid UTF-8, at most `max_chars` units, no control chars.
+bool utf8_text(std::span<const std::uint8_t> bytes, unsigned max_chars)
+{
+	if (bytes.empty() || bytes.size() > 160)
+	{
+		return false;
+	}
+
+	std::size_t pos = 0;
+	unsigned characters = 0;
+
+	while (pos < bytes.size())
+	{
+		const auto first = bytes[pos++];
+		std::uint32_t code = first;
+		unsigned extra = 0;
+		std::uint32_t minimum = 0;
+
+		if (first >= 0xc2 && first <= 0xdf)
+		{
+			extra = 1;
+			code &= 0x1f;
+			minimum = 0x80;
+		} else if (first >= 0xe0 && first <= 0xef)
+		{
+			extra = 2;
+			code &= 0x0f;
+			minimum = 0x800;
+		} else if (first >= 0xf0 && first <= 0xf4)
+		{
+			extra = 3;
+			code &= 7;
+			minimum = 0x10000;
+		} else if (first >= 0x80)
+		{
+			return false;
+		}
+
+		if (extra > bytes.size() - pos)
+		{
+			return false;
+		}
+
+		for (unsigned i = 0; i < extra; ++i)
+		{
+			const auto next = bytes[pos++];
+
+			if ((next & 0xc0) != 0x80)
+			{
+				return false;
+			}
+
+			code = (code << 6) | (next & 0x3f);
+		}
+
+		if (code < minimum || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff) || code < 0x20 || (code >= 0x7f && code <= 0x9f))
+		{
+			return false;
+		}
+
+		if (++characters > max_chars)
+		{
+			return false;
+		}
+	}
+
+	return true;
+}
+
+}
+
+bool plausibleName(std::span<const std::uint8_t> bytes)
+{
+	return utf8_text(bytes, 40);
+}
+
+bool plausibleEntityName(std::span<const std::uint8_t> bytes)
+{
+	return utf8_text(bytes, 80);
+}
+
+std::optional<DamageEvent> decodeDirect(std::span<const std::uint8_t> body)
+{
+	std::vector<ProtoField> fields;
+
+	if (!parseProtobuf(body, fields))
+	{
+		return std::nullopt;
+	}
+
+	// field 8 can be smaller or absent, so use field 5 for total damage
+	const ProtoField *damage_field = nullptr;
+
+	for (const auto &field : fields)
+	{
+		if (field.number != FIELD_DAMAGE)
+		{
+			continue;
+		}
+
+		if (field.wire != 2 || damage_field)
+		{
+			return std::nullopt;
+		}
+
+		damage_field = &field;
+	}
+
+	// A fully blocked hit carries an empty damage container, not a malformed hit.
+	const auto damage = damage_field && !damage_field->bytes.empty() ? nestedFirstVarint(damage_field->bytes) : std::optional<std::uint64_t>{0};
+
+	if (damage_field && (!damage || (*damage & 1)))
+	{
+		return std::nullopt;
+	}
+
+	for (const auto id : {FIELD_CASTER_ID, FIELD_TARGET_ID})
+	{
+		const auto *field = findField(fields, id);
+
+		if (!field || field->wire != 0 || field->varint == 0)
+		{
+			return std::nullopt;
+		}
+	}
+
+	DamageEvent event;
+	event.damage = damage ? halve(*damage) : 0;
+
+	if (const auto value = fieldScalar(findField(fields, FIELD_HEALTH)))
+	{
+		if (*value & 1)
+		{
+			return std::nullopt;
+		}
+
+		event.target_hp = halve(*value);
+		event.has_target_hp = true;
+	}
+
+	if (const auto *field = findField(fields, FIELD_CASTER_ID))
+	{
+		event.caster_id = field->varint;
+	}
+
+	if (const auto *field = findField(fields, FIELD_TARGET_ID))
+	{
+		event.target_id = field->varint;
+	}
+
+	if (const auto *field = findField(fields, FIELD_HIT_RESULT))
+	{
+		if (field->wire != 0)
+		{
+			return std::nullopt;
+		}
+
+		event.hit_result = field->varint;
+		event.has_hit_result = true;
+	}
+
+	if (const auto *field = findField(fields, FIELD_KILLED))
+	{
+		if (field->wire != 0)
+		{
+			return std::nullopt;
+		}
+
+		event.killed = field->varint != 0;
+	}
+
+	return event;
+}
+
+std::optional<DotEvent> decodeDot(std::span<const std::uint8_t> body)
+{
+	std::vector<ProtoField> fields;
+
+	if (!parseProtobuf(body, fields))
+	{
+		return std::nullopt;
+	}
+
+	const auto *caster = findField(fields, DOT_CASTER_FIELD);
+	const auto *target = findField(fields, DOT_TARGET_FIELD);
+	const auto *damage = findField(fields, DOT_DAMAGE_FIELD);
+
+	if (!caster || caster->wire != 0 || caster->varint == 0)
+	{
+		return std::nullopt;
+	}
+
+	if (!target || target->wire != 0 || target->varint == 0)
+	{
+		return std::nullopt;
+	}
+
+	if (!damage || damage->wire != 0 || damage->varint == 0 || (damage->varint & 1))
+	{
+		return std::nullopt;
+	}
+
+	DotEvent event;
+	event.damage = halve(damage->varint);
+	event.caster_id = caster->varint;
+	event.target_id = target->varint;
+
+	return event;
+}
+
+std::optional<HealEvent> decodeHeal(std::span<const std::uint8_t> body)
+{
+	std::vector<ProtoField> fields;
+
+	if (!parseProtobuf(body, fields))
+	{
+		return std::nullopt;
+	}
+
+	const auto *caster = findField(fields, HEAL_CASTER_FIELD);
+	const auto *target = findField(fields, HEAL_TARGET_FIELD);
+	const auto *amount = findField(fields, HEAL_AMOUNT_FIELD);
+
+	if (!caster || caster->wire != 0 || caster->varint == 0)
+	{
+		return std::nullopt;
+	}
+
+	if (!target || target->wire != 0 || target->varint == 0)
+	{
+		return std::nullopt;
+	}
+
+	if (!amount || amount->wire != 0 || amount->varint == 0 || (amount->varint & 1))
+	{
+		return std::nullopt;
+	}
+
+	HealEvent event;
+	event.amount = halve(amount->varint);
+	event.caster_id = caster->varint;
+	event.target_id = target->varint;
+
+	return event;
+}
+
+std::optional<HealEvent> decodeHot(std::span<const std::uint8_t> body)
+{
+	std::vector<ProtoField> fields;
+
+	if (!parseProtobuf(body, fields))
+	{
+		return std::nullopt;
+	}
+
+	const auto *caster = findField(fields, HOT_CASTER_FIELD);
+	const auto *target = findField(fields, HOT_TARGET_FIELD);
+	const auto *amount = findField(fields, HOT_AMOUNT_FIELD);
+
+	if (!caster || caster->wire != 0 || caster->varint == 0)
+	{
+		return std::nullopt;
+	}
+
+	if (!target || target->wire != 0 || target->varint == 0)
+	{
+		return std::nullopt;
+	}
+
+	if (!amount || amount->wire != 0 || amount->varint == 0 || (amount->varint & 1))
+	{
+		return std::nullopt;
+	}
+
+	HealEvent event;
+	event.amount = halve(amount->varint);
+	event.caster_id = caster->varint;
+	event.target_id = target->varint;
+
+	return event;
+}
+
+std::optional<CastEvent> decodeCast(std::span<const std::uint8_t> body)
+{
+	std::vector<ProtoField> fields;
+
+	if (!parseProtobuf(body, fields))
+	{
+		return std::nullopt;
+	}
+
+	const auto *caster = findField(fields, CAST_CASTER_FIELD);
+	const auto *total = findField(fields, CAST_TOTAL_FIELD);
+	const auto *special = findField(fields, CAST_SPECIAL_FIELD);
+
+	if (!caster || caster->wire != 0 || caster->varint == 0 || (total && total->wire != 0) || (special && special->wire != 0))
+	{
+		return std::nullopt;
+	}
+
+	CastEvent event;
+	event.caster_id = caster->varint;
+	event.total_ms = total ? total->varint : 0;
+	event.q_attack = special && special->varint == 1;
+
+	return event;
+}
+
+std::optional<EntityHp> decodeEntityHp(std::span<const std::uint8_t> body)
+{
+	std::vector<ProtoField> fields;
+
+	if (!parseProtobuf(body, fields))
+	{
+		return std::nullopt;
+	}
+
+	const auto *entity = findField(fields, 1);
+	const auto *attributes = findField(fields, 2);
+	std::vector<ProtoField> stats;
+
+	if (!entity || entity->wire != 0 || !entity->varint || !attributes || attributes->wire != 2 || !parseProtobuf(attributes->bytes, stats))
+	{
+		return std::nullopt;
+	}
+
+	const auto hp = fieldScalar(findField(stats, 4));
+
+	if (!hp || (*hp & 1))
+	{
+		return std::nullopt;
+	}
+
+	return EntityHp{entity->varint, halve(*hp)};
+}
+
+std::optional<EntityMaxHp> decodeEntityMaxHp(std::span<const std::uint8_t> body)
+{
+	std::vector<ProtoField> fields;
+
+	if (!parseProtobuf(body, fields))
+	{
+		return std::nullopt;
+	}
+
+	const auto *entity = findField(fields, 1);
+	const auto *attributes = findField(fields, 2);
+
+	if (!entity || entity->wire != 0 || !entity->varint || !attributes || attributes->wire != 2)
+	{
+		return std::nullopt;
+	}
+
+	std::vector<ProtoField> stats;
+
+	if (!parseProtobuf(attributes->bytes, stats))
+	{
+		return std::nullopt;
+	}
+
+	const auto *maximum = findField(stats, 7);
+
+	if (!maximum || maximum->wire != 2)
+	{
+		return std::nullopt;
+	}
+
+	const auto max_hp = nestedFirstVarint(maximum->bytes);
+
+	if (!max_hp || !*max_hp || (*max_hp & 1))
+	{
+		return std::nullopt;
+	}
+
+	if (const auto current_hp = fieldScalar(findField(stats, 4)); current_hp && *current_hp > *max_hp)
+	{
+		return std::nullopt;
+	}
+
+	return EntityMaxHp{entity->varint, halve(*max_hp)};
+}
+
+std::optional<CharacterName> decodeLoginCharacter(std::span<const std::uint8_t> body)
+{
+	std::vector<ProtoField> fields;
+
+	if (!parseProtobuf(body, fields))
+	{
+		return std::nullopt;
+	}
+
+	const auto *character = findField(fields, LOGIN_CHARACTER_ID_FIELD);
+	const auto *name = findField(fields, LOGIN_CHARACTER_NAME_FIELD);
+
+	if (!character || character->wire != 0 || !character->varint || !name || name->wire != 2 || !plausibleName(name->bytes))
+	{
+		return std::nullopt;
+	}
+
+	return CharacterName{character->varint, {name->bytes.begin(), name->bytes.end()}};
+}
+
+std::optional<std::uint64_t> decodeLoginEntity(std::span<const std::uint8_t> body)
+{
+	std::vector<ProtoField> fields;
+
+	if (!parseProtobuf(body, fields))
+	{
+		return std::nullopt;
+	}
+
+	std::uint64_t entity_id = 0;
+	std::size_t effect_count = 0;
+
+	for (const auto &field : fields)
+	{
+		if (field.number != LOGIN_EFFECTS_FIELD)
+		{
+			continue;
+		}
+
+		const auto owner = effect_owner(field);
+
+		if (!owner || (entity_id && entity_id != owner))
+		{
+			return std::nullopt;
+		}
+
+		entity_id = owner;
+		++effect_count;
+	}
+
+	// A lone buff could have been applied by another player.
+	return effect_count >= 2 ? std::optional{entity_id} : std::nullopt;
+}
+
+std::optional<VisibleEntity> decodeVisible(std::span<const std::uint8_t> body)
+{
+	std::vector<ProtoField> fields;
+
+	if (!parseProtobuf(body, fields))
+	{
+		return std::nullopt;
+	}
+
+	const auto *name = findField(fields, VISIBLE_NAME_FIELD);
+	const auto *character = findField(fields, VISIBLE_CHAR_ID_FIELD);
+	const auto *entity = findField(fields, VISIBLE_ENTITY_ID_FIELD);
+
+	if (!name || name->wire != 2 || !plausibleName(name->bytes))
+	{
+		return std::nullopt;
+	}
+
+	if (!character || character->wire != 0 || character->varint == 0)
+	{
+		return std::nullopt;
+	}
+
+	if (!entity || entity->wire != 0 || !entity->varint || entity->varint > std::numeric_limits<std::uint64_t>::max() / 2)
+	{
+		return std::nullopt;
+	}
+
+	VisibleEntity result;
+	result.name.assign(name->bytes.begin(), name->bytes.end());
+	result.char_id = character->varint;
+	result.entity_id = entity->varint * 2;
+
+	return result;
+}
+
+std::optional<EntityName> decodeEntityName(std::span<const std::uint8_t> body)
+{
+	std::vector<ProtoField> fields;
+
+	if (!parseProtobuf(body, fields))
+	{
+		return std::nullopt;
+	}
+
+	const auto *id = findField(fields, ENTITY_NAME_ID_FIELD);
+	const auto *name = findField(fields, ENTITY_NAME_TEXT_FIELD);
+
+	if (!id || id->wire != 2 || !name || name->wire != 2)
+	{
+		return std::nullopt;
+	}
+
+	if (!plausibleEntityName(name->bytes))
+	{
+		return std::nullopt;
+	}
+
+	// field 1 contains a raw varint rather than a protobuf message
+	std::size_t offset = 0;
+	std::uint64_t entity = 0;
+
+	if (!readVarint(id->bytes, offset, entity) || entity == 0)
+	{
+		return std::nullopt;
+	}
+
+	EntityName result;
+	result.entity_id = entity;
+	result.name.assign(name->bytes.begin(), name->bytes.end());
+
+	return result;
+}
+
+std::optional<std::uint64_t> decodeNpcSpawn(std::span<const std::uint8_t> body)
+{
+	std::vector<ProtoField> fields;
+
+	if (!parseProtobuf(body, fields))
+	{
+		return std::nullopt;
+	}
+
+	const auto *entity = findField(fields, 3);
+	const auto *npc_template = findField(fields, 4);
+	const auto *repeated_template = findField(fields, 32);
+
+	if (!entity || entity->wire != 0 || !entity->varint || !npc_template || npc_template->wire != 0 || !npc_template->varint || !repeated_template || repeated_template->wire != 0 || repeated_template->varint != npc_template->varint)
+	{
+		return std::nullopt;
+	}
+
+	return entity->varint;
+}
+
+std::optional<DeathEvent> decodeDeath(std::span<const std::uint8_t> body)
+{
+	std::vector<ProtoField> fields;
+
+	if (!parseProtobuf(body, fields))
+	{
+		return std::nullopt;
+	}
+
+	const auto *entity = findField(fields, DEATH_ENTITY_FIELD);
+	const auto *state = findField(fields, DEATH_STATE_FIELD);
+
+	if (!entity || entity->wire != 0 || entity->varint == 0)
+	{
+		return std::nullopt;
+	}
+
+	if (!state || state->wire != 2)
+	{
+		return std::nullopt;
+	}
+
+	DeathEvent event;
+	event.entity_id = entity->varint;
+	event.died = state->bytes.empty();
+
+	return event;
+}
+
+std::optional<std::uint64_t> decodeDespawn(std::span<const std::uint8_t> body)
+{
+	std::vector<ProtoField> fields;
+
+	if (!parseProtobuf(body, fields))
+	{
+		return std::nullopt;
+	}
+
+	const auto *entity = findField(fields, DESPAWN_ENTITY_FIELD);
+	const auto *state = findField(fields, DESPAWN_STATE_FIELD);
+
+	if (!entity || entity->wire != 0 || entity->varint == 0)
+	{
+		return std::nullopt;
+	}
+
+	// The same opcode also carries aggro updates ({1: entity, 2: other_entity,
+	// 3: value}); requiring the small state value 1 keeps only the removals.
+	if (!state || state->wire != 0 || state->varint != 1)
+	{
+		return std::nullopt;
+	}
+
+	return entity->varint;
+}
+
+bool isZoneTransition(std::span<const std::uint8_t> body)
+{
+	std::vector<ProtoField> fields;
+
+	if (!parseProtobuf(body, fields))
+	{
+		return false;
+	}
+
+	const auto *old_zone = findField(fields, ZONE_OLD_FIELD);
+	const auto *new_zone = findField(fields, ZONE_NEW_FIELD);
+
+	return old_zone && old_zone->wire == 0 && old_zone->varint && new_zone && new_zone->wire == 0 && new_zone->varint && old_zone->varint != new_zone->varint;
+}
+
+}

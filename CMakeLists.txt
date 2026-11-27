@@ -1,0 +1,40 @@
+cmake_minimum_required(VERSION 3.21)
+project(tl-dps-overlay LANGUAGES CXX)
+
+if(NOT WIN32 OR NOT MSVC)
+	message(FATAL_ERROR "tl-dps-overlay requires Windows and MSVC.")
+endif()
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+add_compile_options(/W4 /WX /permissive- /utf-8)
+add_compile_definitions(WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
+
+add_library(packet src/packet.cpp)
+target_include_directories(packet PUBLIC src)
+
+add_library(decoder
+	src/protobuf.cpp
+	src/stream.cpp
+	src/framing.cpp
+	src/protocol.cpp
+	src/decode.cpp)
+target_include_directories(decoder PUBLIC src)
+
+add_executable(tl-dps-overlay WIN32 src/main.cpp src/overlay.cpp src/firewall.cpp src/npcap.cpp resources/resources.rc)
+target_include_directories(tl-dps-overlay PRIVATE resources)
+target_link_libraries(tl-dps-overlay PRIVATE packet decoder ws2_32 iphlpapi advapi32 user32 gdi32 gdiplus shell32 ole32 oleaut32)
+
+target_link_options(tl-dps-overlay PRIVATE "/MANIFESTUAC:level='requireAdministrator' uiAccess='false'")
+
+# Build the executable straight into the project root (no per-config subfolder),
+# so `tl-dps-overlay.exe` lands next to CMakeLists.txt.
+set_target_properties(tl-dps-overlay PROPERTIES
+	RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_SOURCE_DIR}"
+	RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_SOURCE_DIR}"
+	RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO "${CMAKE_SOURCE_DIR}"
+	RUNTIME_OUTPUT_DIRECTORY_MINSIZEREL "${CMAKE_SOURCE_DIR}")
+
+install(TARGETS tl-dps-overlay RUNTIME DESTINATION .)

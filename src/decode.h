@@ -1,0 +1,207 @@
+#pragma once
+
+#include "protocol.h"
+
+#include <cstdint>
+#include <compare>
+#include <map>
+#include <set>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace dps
+{
+
+// A caster that has not dealt damage for this long is greying out and its DPS
+// freezes (the row stays in the list). Distinct from the combat-clear gap below.
+inline constexpr double STALE_SECONDS = 5.0;
+
+// close the combat window without splitting short boss-to-add transitions
+inline constexpr double COMBAT_CLEAR_SECONDS = 60.0;
+
+// hold briefly to absorb interleaved boss and add hits
+inline constexpr double TARGET_HOLD_SECONDS = 1.0;
+
+// The server can reuse an entity ID for a different character during one combat.
+struct CasterKey
+{
+	std::uint64_t entity_id = 0;
+	std::uint64_t char_id = 0;
+	auto operator<=>(const CasterKey &) const = default;
+};
+
+// One attacker's contribution within the current combat.
+struct CasterStat
+{
+	std::uint64_t damage = 0;
+	std::uint64_t periodic_damage = 0; // subset of damage, retained regardless of the D button
+	std::uint64_t healing = 0;		   // healing dealt to other players across the combat
+	double last_hit = 0.0;			   // stream seconds of this caster's latest hit
+	double active_seconds = 0.0;	   // active time on this target up to last_hit
+	double dps = 0.0;				   // damage / active_seconds; frozen once stale
+	bool stale = false;
+	// death and zone transitions stop the row before the idle timeout
+	bool stopped = false;
+};
+
+// A player death during the current combat, used for the HP-bar timeline marker.
+struct DeathMark
+{
+	std::uint64_t entity_id = 0; // dead player's combat entity id (maps to a list rank)
+	std::uint64_t target_hp = 0; // followed target's HP at the moment of death
+};
+
+// an unordered pair because swapping active weapons can switch slots
+struct WeaponPair
+{
+	std::uint8_t first = 0;	 // field 6 / 2
+	std::uint8_t second = 0; // field 7 / 2
+};
+
+// Aggregated view of the current (or most recent retained) combat.
+struct CombatSummary
+{
+	bool started = false; // retained combat data present
+	double elapsed = 0.0; // active time on the displayed target (idle gaps out)
+	// Visible only while the current connection can still extend this combat.
+	int reset_countdown = 0;
+	// Damage dealt to the target the meter follows: the denominator for each
+	// caster's share. Scoped to the current target, exactly like `casters`.
+	std::uint64_t total_damage = 0;
+	// Sum of healing dealt by the followed target's casters: the denominator
+	// for each caster's healing share, the healing mirror of total_damage.
+	std::uint64_t total_healing = 0;
+	// Number of targets in the current combat roster. The overlay shows its
+	// cycle button only when there is more than one.
+	std::size_t target_count = 0;
+	// Damage and timing per (entity, character) identity for this target. The
+	// list swaps when the followed target changes so it shows who hit that mob.
+	std::map<CasterKey, CasterStat> casters;
+	// Resolved names per row. Unnamed rows display their entity ID.
+	std::map<CasterKey, std::string> caster_names;
+	// Resolved weapon pair per row (both zero when unknown). The
+	// overlay picks a role icon from the set of the two ids.
+	std::map<CasterKey, WeaponPair> caster_weapons;
+	// Player deaths on the followed target, with that target's HP at each death.
+	std::vector<DeathMark> death_marks;
+	// mid-session captures can miss the local player ID, so hits select the target
+	std::uint64_t target_id = 0;
+	std::uint64_t target_hp = 0;
+	std::uint64_t target_max_hp = 0;
+	bool has_target_hp = false;
+	bool target_max_hp_exact = false;
+	// monster name from 0x446f
+	std::string target_name;
+	// Q presence is separate from its internal countdown when no duration was sent.
+	bool target_q_attack = false;
+	double target_cast_remaining = 0.0;
+
+	// Selects the displayed numerator without changing retained combat data or clocks.
+	CombatSummary damageView(bool include_periodic_damage) const;
+};
+
+// combat state and name directories for one captured connection
+class Decoder
+{
+public:
+	// `seconds` is a monotonic stream clock (steady-clock elapsed for live capture).
+	void onMessage(std::uint16_t opcode, std::span<const std::uint8_t> body, double seconds);
+
+	// Manual reset: drop the current/frozen combat back to the empty state.
+	void clear();
+	bool hasCombat() const
+	{
+		return started;
+	}
+
+	// A suspended capture displays the retained combat with stale rows and no countdown.
+	CombatSummary summary(double seconds, bool receiving = true) const;
+
+	// Cycle the displayed target to the next one in the combat roster. Damage and
+	// healing keep accumulating for every target; only the view changes.
+	void cycle_target();
+
+private:
+	// The target the summary should display: the manual pin while its target is
+	// still in the roster, otherwise the auto target (last-hit hold).
+	std::uint64_t shown_target() const;
+	void reset_combat(double seconds);
+	void remember_name(std::uint64_t char_id, std::string name);
+	void remember_entity(std::uint64_t entity_id, std::uint64_t char_id);
+	void remember_player(std::uint64_t entity_id);
+	void remember_npc(std::uint64_t entity_id);
+	void discard_player_target(std::uint64_t entity_id);
+	void refresh_combat();
+	void remember_login_entity();
+	void remember_profile(std::span<const std::uint8_t> body);
+	void remember_entity_name(std::span<const std::uint8_t> body);
+	void remember_visible(std::span<const std::uint8_t> body);
+	void stop_caster(std::uint64_t entity_id);
+	void stop_all_casters();
+	void finish_target(std::uint64_t entity_id);
+	// Records a player death on every target that entity hit, so the marker shows
+	// on whichever target is displayed.
+	void record_death(std::uint64_t entity_id);
+	// Shared accumulation for direct and periodic hits: extends the
+	// combat window and adds `damage` to the (caster, target) pair.
+	void apply_damage(std::uint64_t caster_id, std::uint64_t target_id, std::uint64_t damage, bool periodic, bool has_target_hp, std::uint64_t target_hp, double seconds);
+
+	// Adds `amount` to the caster's combat-wide healing total, skipping self-heals
+	// (caster == target). Healing is target-independent, so it never extends the
+	// combat window or the target's caster list; the summary attaches it to
+	// whichever caster appears there.
+	void apply_heal(std::uint64_t caster_id, std::uint64_t target_id, std::uint64_t amount, double seconds);
+
+	// In-memory directory scoped to one captured TCP connection.
+	std::map<std::uint64_t, std::string> char_to_name;
+	std::map<std::uint64_t, std::uint64_t> entity_to_char;
+	std::map<std::uint64_t, std::uint64_t> char_to_entity;
+	std::set<std::uint64_t> player_entities; // known from combat even without a name
+	std::set<std::uint64_t> npc_entities;	 // positive spawn/name evidence, not combat heuristics
+	std::uint64_t login_char_id = 0;
+	std::uint64_t login_entity_id = 0;
+	// Equipped weapon pair per character id, from the same profile that carries
+	// the name. Keyed by character so a re-mapped entity keeps its class.
+	std::map<std::uint64_t, WeaponPair> char_to_weapons;
+	// Monster/NPC name per combat entity id (0x446f), for the target header.
+	std::map<std::uint64_t, std::string> entity_to_name;
+	// Maximum HP can be announced before the first hit, so it lives with the connection.
+	std::map<std::uint64_t, std::uint64_t> entity_max_hp;
+	// Use the same identity as damage so a reused entity ID cannot transfer healing.
+	std::map<CasterKey, std::uint64_t> caster_healing;
+	// The last hit on any target controls retention for the whole combat.
+	bool started = false;
+	double last_damage_seconds = 0.0;
+	struct HitTime
+	{
+		double seconds = 0.0;
+		CasterKey caster;
+	};
+	std::size_t timing_events = 0;
+	struct TargetStat
+	{
+		std::uint64_t damage = 0;
+		std::uint64_t hp = 0;
+		std::uint64_t highest_hp = 0; // fallback when the server's maximum was missed
+		bool has_hp = false;
+		double last_hit_seconds = 0.0;
+		double active_seconds = 0.0; // gap beyond STALE_SECONDS is idle on this target
+		std::map<CasterKey, CasterStat> casters;
+		// Removing an unidentified NPC must also remove its effect on every DPS clock.
+		std::vector<HitTime> hit_times;
+		// Deaths of this target's casters, for the HP-bar timeline markers.
+		std::vector<DeathMark> deaths;
+		bool q_attack = false;
+		// End of the announced ability window; zero means no duration was sent.
+		double cast_end = 0.0;
+	};
+	std::map<std::uint64_t, TargetStat> targets;
+	// The entity id of the most recent damage event: the mob the player is
+	// hitting now. Reset with the combat so a stale target never survives.
+	std::uint64_t current_target_id = 0;
+	// Manual display override set by the cycle button; 0 = follow current_target_id.
+	std::uint64_t pinned_target = 0;
+};
+
+}

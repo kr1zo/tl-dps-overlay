@@ -1,0 +1,67 @@
+# Project style, compatible with clang-format 19.
+Language: Cpp
+BasedOnStyle: LLVM
+
+# alas, non-zero limit tries to realign a bunch of stuff, eg. enum/string lists etc
+ColumnLimit: 0
+
+UseTab: Always
+TabWidth: 4
+
+IndentWidth: 4
+IndentCaseLabels: true
+
+AccessModifierOffset: -4
+
+SpaceBeforeParens: ControlStatements
+SpaceInEmptyParentheses: false
+SpacesInParentheses: false
+SpaceBeforeInheritanceColon: false
+SpaceBeforeCtorInitializerColon: false
+SpaceBeforeRangeBasedForLoopColon: true
+
+BreakBeforeBraces: Custom
+BraceWrapping:
+  AfterClass:      true
+  AfterCaseLabel:  true
+  AfterControlStatement: true
+  AfterEnum:       true
+  AfterFunction:   true
+  AfterNamespace:  true
+  AfterObjCDeclaration: false
+  AfterStruct:     true
+  AfterUnion:      true
+  BeforeCatch:     false
+  BeforeElse:      false
+  IndentBraces:    false
+  BeforeLambdaBody: false
+
+KeepEmptyLinesAtTheStartOfBlocks: false
+
+AllowShortFunctionsOnASingleLine: None
+AllowShortBlocksOnASingleLine: Never
+AllowShortCaseLabelsOnASingleLine: false
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLambdasOnASingleLine: None
+
+MaxEmptyLinesToKeep: 2
+
+PackConstructorInitializers: CurrentLine
+BreakConstructorInitializers: BeforeComma
+
+AlignAfterOpenBracket: DontAlign
+AlignConsecutiveDeclarations: false
+AlignTrailingComments: true
+
+PointerAlignment: Right
+ReferenceAlignment: Right
+
+BinPackParameters: false
+BinPackArguments: false
+AllowAllParametersOfDeclarationOnNextLine: false
+
+SortIncludes: Never
+LambdaBodyIndentation: OuterScope
+AlignEscapedNewlines: DontAlign
+SpaceAfterTemplateKeyword: false
+FixNamespaceComments: false

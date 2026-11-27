@@ -1,0 +1,1295 @@
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <mstcpip.h>
+#include <windows.h>
+#include <iphlpapi.h>
+#include <tlhelp32.h>
+#include <shellapi.h>
+
+#include "packet.h"
+#include "capture.h"
+#include "decode.h"
+#include "firewall.h"
+#include "framing.h"
+#include "npcap.h"
+#include "overlay.h"
+#include "protocol.h"
+#include "stream.h"
+
+#include <algorithm>
+#include <array>
+#include <charconv>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <ctime>
+#include <cwchar>
+#include <exception>
+#include <filesystem>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace
+{
+using Clock = std::chrono::steady_clock;
+constexpr unsigned DEFAULT_PORT = 11000;
+constexpr auto REPAINT_EVERY = std::chrono::milliseconds(100);
+constexpr auto CAPTURE_TIMEOUT = std::chrono::seconds(10);
+
+// Missing packets, rather than Windows-only rules, determine capture failure.
+constexpr char RAW_NO_TRAFFIC_MESSAGE[] = "Нет данных от игры.\nПроверьте настройки брандмауэра.";
+
+// A second copy in the same directory must still be detected without embedding a
+// greppable product name, so the mutex name is derived from the executable path.
+std::wstring single_instance_mutex_name()
+{
+	std::array<wchar_t, MAX_PATH> path{};
+	const DWORD length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+
+	if (!length || length >= path.size())
+	{
+		return L"Local\\overlay";
+	}
+
+	// FNV-1a over the path yields a short, stable, location-bound token.
+	std::uint32_t hash = 2166136261u;
+
+	for (DWORD i = 0; i < length; ++i)
+	{
+		hash ^= static_cast<std::uint32_t>(path[i]);
+		hash *= 16777619u;
+	}
+
+	wchar_t name[64];
+	std::swprintf(name, 64, L"Local\\%08lx", static_cast<unsigned long>(hash));
+	return name;
+}
+
+bool has_administrator_rights()
+{
+	alignas(SID) BYTE administrators_sid[SECURITY_MAX_SID_SIZE];
+	DWORD sid_size = sizeof(administrators_sid);
+	const BOOL sid_created = CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, administrators_sid, &sid_size);
+	BOOL is_administrator = FALSE;
+
+	return sid_created && CheckTokenMembership(nullptr, administrators_sid, &is_administrator) && is_administrator;
+}
+
+[[noreturn]] void fail(const char *operation, unsigned long code)
+{
+	throw std::runtime_error(std::string(operation) + ": ошибка Windows " + std::to_string(code) + ".");
+}
+
+struct Handle
+{
+	HANDLE value = INVALID_HANDLE_VALUE;
+	explicit Handle(HANDLE handle)
+		: value(handle)
+	{
+	}
+	~Handle()
+	{
+		if (value != INVALID_HANDLE_VALUE)
+		{
+			CloseHandle(value);
+		}
+	}
+	Handle(const Handle &) = delete;
+	Handle &operator=(const Handle &) = delete;
+};
+
+struct Winsock
+{
+	Winsock()
+	{
+		WSADATA data{};
+		const int error = WSAStartup(MAKEWORD(2, 2), &data);
+
+		if (error)
+		{
+			fail("Запуск сетевой подсистемы", error);
+		}
+	}
+	~Winsock()
+	{
+		WSACleanup();
+	}
+	Winsock(const Winsock &) = delete;
+	Winsock &operator=(const Winsock &) = delete;
+};
+
+struct Socket
+{
+	SOCKET value = socket(AF_INET, SOCK_RAW, IPPROTO_IP);
+	Socket()
+	{
+		if (value == INVALID_SOCKET)
+		{
+			const auto error = WSAGetLastError();
+
+			if (error == WSAEACCES)
+			{
+				throw std::runtime_error("Запустите оверлей от имени администратора.");
+			}
+
+			fail("Создание сокета", error);
+		}
+	}
+	~Socket()
+	{
+		closesocket(value);
+	}
+	Socket(const Socket &) = delete;
+	Socket &operator=(const Socket &) = delete;
+};
+
+// Presents a raw socket to the decoder as a PacketSource. The SOCKET is owned by
+// the caller's `Socket`, which outlives the source.
+struct RawSocketSource final: dps::PacketSource
+{
+	SOCKET socket_value;
+
+	explicit RawSocketSource(SOCKET value)
+		: socket_value(value)
+	{
+	}
+
+	std::size_t receive(std::span<std::uint8_t> buffer) override
+	{
+		const int length = recv(socket_value, reinterpret_cast<char *>(buffer.data()), static_cast<int>(buffer.size()), 0);
+
+		if (length == SOCKET_ERROR)
+		{
+			const auto error = WSAGetLastError();
+
+			if (error != WSAETIMEDOUT)
+			{
+				fail("Приём пакетов", error);
+			}
+
+			return 0;
+		}
+
+		return static_cast<std::size_t>(length);
+	}
+};
+
+unsigned number(std::string_view text, unsigned maximum)
+{
+	unsigned result = 0;
+	const auto parsed = std::from_chars(text.data(), text.data() + text.size(), result);
+
+	if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() || result == 0 || result > maximum)
+	{
+		throw std::runtime_error("Некорректное число: " + std::string(text));
+	}
+
+	return result;
+}
+
+struct Options
+{
+	unsigned port = DEFAULT_PORT;
+	std::filesystem::path messages;
+	std::filesystem::path raw;
+};
+
+Options parse_options(int argc, char **argv)
+{
+	Options options;
+
+	for (int i = 1; i < argc; ++i)
+	{
+		const std::string_view arg = argv[i];
+
+		if (arg == "--port")
+		{
+			if (i + 1 == argc)
+			{
+				throw std::runtime_error("Укажите номер порта после --port.");
+			}
+
+			options.port = number(argv[++i], 65535);
+		} else if (arg == "--log" || arg == "--raw")
+		{
+			if (i + 1 == argc || !argv[i + 1][0])
+			{
+				throw std::runtime_error("Укажите путь к файлу после " + std::string(arg) + ".");
+			}
+
+			const std::string_view utf8 = argv[++i];
+			std::filesystem::path *target = arg == "--log" ? &options.messages : &options.raw;
+			*target = std::u8string(utf8.begin(), utf8.end());
+		} else
+		{
+			throw std::runtime_error("Неизвестный параметр: " + std::string(arg) + ".\nДоступны: --port N, --log FILE.log, --raw FILE.pcap.");
+		}
+	}
+
+	return options;
+}
+
+// Local time lets the log be correlated with actions in the game.
+std::string wall_clock_ms()
+{
+	const auto now = std::chrono::system_clock::now();
+	const auto time = std::chrono::system_clock::to_time_t(now);
+	std::tm local{};
+	localtime_s(&local, &time);
+	const auto millis = std::chrono::duration_cast<std::chrono::milliseconds>(
+							now.time_since_epoch())
+							.count() %
+						1000;
+	char buffer[16];
+	std::snprintf(buffer, sizeof(buffer), "%02d:%02d:%02d.%03d", local.tm_hour, local.tm_min, local.tm_sec, static_cast<int>(millis));
+
+	return buffer;
+}
+
+HANDLE open_log(const std::filesystem::path &path, const char *operation)
+{
+	if (path.empty())
+	{
+		return INVALID_HANDLE_VALUE;
+	}
+
+	const HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+
+	if (file == INVALID_HANDLE_VALUE)
+	{
+		fail(operation, GetLastError());
+	}
+
+	return file;
+}
+
+constexpr char HEX_DIGITS[] = "0123456789abcdef";
+
+struct FieldLevel
+{
+	std::vector<dps::ProtoField> fields;
+	std::size_t next = 0;
+};
+
+void append_hex(std::string &out, std::span<const std::uint8_t> bytes)
+{
+	for (const auto byte : bytes)
+	{
+		out += HEX_DIGITS[byte >> 4];
+		out += HEX_DIGITS[byte & 0x0f];
+	}
+}
+
+void append_field_string(std::string &out, std::span<const std::uint8_t> bytes)
+{
+	const std::string_view text(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+	out += '"';
+
+	for (std::size_t i = 0; i < text.size(); ++i)
+	{
+		const char ch = text[i];
+
+		// A Unicode line separator must not split a log entry in a text reader.
+		if (ch == '\xe2' && text.substr(i, 2) == "\xe2\x80" && i + 2 < text.size() && (text[i + 2] == '\xa8' || text[i + 2] == '\xa9'))
+		{
+			out += text[i + 2] == '\xa8' ? "\\u2028" : "\\u2029";
+			i += 2;
+			continue;
+		}
+
+		if (ch == '"' || ch == '\\')
+		{
+			out += '\\';
+		}
+
+		out += ch;
+	}
+
+	out += '"';
+}
+
+void append_fields(std::string &out, std::span<const std::uint8_t> body, std::vector<FieldLevel> &levels)
+{
+	const auto open_fields = [&](std::span<const std::uint8_t> bytes, std::size_t depth) {
+		if (depth == levels.size())
+		{
+			levels.emplace_back();
+		}
+
+		auto &level = levels[depth];
+		level.fields.clear();
+		level.next = 0;
+
+		if (!dps::parseProtobuf(bytes, level.fields))
+		{
+			return false;
+		}
+
+		out += '{';
+
+		return true;
+	};
+
+	if (!open_fields(body, 0))
+	{
+		out += "unparsed[";
+		append_hex(out, body);
+		out += ']';
+		return;
+	}
+
+	// Nested messages can be deep enough to exhaust the call stack.
+	std::size_t depth = 0;
+
+	while (true)
+	{
+		auto &level = levels[depth];
+
+		if (level.next == level.fields.size())
+		{
+			out += '}';
+
+			if (depth == 0)
+			{
+				return;
+			}
+
+			--depth;
+			continue;
+		}
+
+		if (level.next != 0)
+		{
+			out += ' ';
+		}
+
+		const auto field = level.fields[level.next++];
+		out += std::to_string(field.number);
+		out += '=';
+
+		if (field.wire != 2)
+		{
+			out += std::to_string(field.varint);
+			continue;
+		}
+
+		if (dps::plausibleEntityName(field.bytes))
+		{
+			append_field_string(out, field.bytes);
+			continue;
+		}
+
+		// Without a schema, a length-delimited field may contain opaque bytes.
+		if (!field.bytes.empty() && open_fields(field.bytes, depth + 1))
+		{
+			++depth;
+			continue;
+		}
+
+		out += "bytes[";
+		append_hex(out, field.bytes);
+		out += ']';
+	}
+}
+
+class MessageLog
+{
+public:
+	const std::string &error() const
+	{
+		return recording_error;
+	}
+
+	explicit MessageLog(const std::filesystem::path &path)
+		: file(open_log(path, "Создание журнала"))
+	{
+	}
+
+	void writeFrames(std::span<const dps::Frame> frames)
+	{
+		if (!enabled() || frames.empty())
+		{
+			return;
+		}
+
+		const auto timestamp = wall_clock_ms();
+		std::vector<FieldLevel> levels;
+		std::string line;
+
+		for (const auto &frame : frames)
+		{
+			line = timestamp;
+			line += "\t0x";
+
+			for (int shift = 12; shift >= 0; shift -= 4)
+			{
+				line += HEX_DIGITS[(frame.opcode >> shift) & 0x0f];
+			}
+
+			line += '\t';
+			append_fields(line, frame.body, levels);
+			line += '\n';
+
+			if (!append(line, timestamp))
+			{
+				return;
+			}
+		}
+
+		flush();
+	}
+
+	void captureEvent(std::string_view event, std::string_view detail = {})
+	{
+		if (!enabled())
+		{
+			return;
+		}
+
+		const auto timestamp = wall_clock_ms();
+		std::string line = timestamp + "\t# capture ";
+		line += event;
+		line += '\t';
+
+		for (const char ch : detail)
+		{
+			line += ch == '\r' || ch == '\n' || ch == '\t' ? ' ' : ch;
+		}
+
+		line += '\n';
+		append(line, timestamp);
+		flush();
+	}
+
+private:
+	bool enabled() const
+	{
+		return file.value != INVALID_HANDLE_VALUE && !stopped;
+	}
+
+	bool append(std::string_view line, const std::string &timestamp)
+	{
+		if (!enabled())
+		{
+			return false;
+		}
+
+		constexpr std::size_t MAX_LOG_BYTES = 256 * 1024 * 1024;
+		constexpr std::string_view LIMIT_MARKER = "\t# truncated\t256 MiB size limit reached\n";
+
+		if (line.size() > MAX_LOG_BYTES - written - buffer.size() - timestamp.size() - LIMIT_MARKER.size())
+		{
+			flush();
+			stopped = true;
+			std::string marker = timestamp;
+			marker += LIMIT_MARKER;
+			write(marker);
+			return false;
+		}
+
+		buffer += line;
+
+		if (buffer.size() >= 64 * 1024)
+		{
+			flush();
+		}
+
+		return enabled();
+	}
+
+	void flush()
+	{
+		if (!buffer.empty())
+		{
+			write(buffer);
+			buffer.clear();
+		}
+	}
+
+	void write(std::string_view line)
+	{
+		DWORD count = 0;
+
+		if (!WriteFile(file.value, line.data(), static_cast<DWORD>(line.size()), &count, nullptr))
+		{
+			stopped = true;
+			recording_error = "Запись журнала остановлена: ошибка Windows " + std::to_string(GetLastError()) + ".";
+
+			return;
+		}
+
+		if (count != line.size())
+		{
+			stopped = true;
+			recording_error = "Запись журнала остановлена: файл записан не полностью.";
+
+			return;
+		}
+
+		written += count;
+	}
+
+	Handle file;
+	std::string buffer;
+	std::size_t written = 0;
+	bool stopped = false;
+	std::string recording_error;
+};
+
+class RawPacketLog
+{
+public:
+	const std::string &error() const
+	{
+		return recording_error;
+	}
+
+	explicit RawPacketLog(const std::filesystem::path &path)
+		: file(open_log(path, "Создание PCAP"))
+	{
+		if (file.value != INVALID_HANDLE_VALUE)
+		{
+			// MSVC Windows targets are little-endian. Link type 228 stores IPv4 headers.
+			constexpr std::array<std::uint32_t, 6> PCAP_HEADER{0xa1b2c3d4, 0x00040002, 0, 0, 65535, 228};
+			write(std::as_bytes(std::span(PCAP_HEADER)));
+
+			if (!recording_error.empty())
+			{
+				throw std::runtime_error(recording_error);
+			}
+		}
+	}
+
+	// Returns true once when the next complete packet would exceed the file limit.
+	bool writePacket(std::span<const std::uint8_t> packet, std::optional<std::chrono::system_clock::time_point> captured_at = std::nullopt)
+	{
+		if (file.value == INVALID_HANDLE_VALUE || stopped)
+		{
+			return false;
+		}
+
+		const auto timestamp = captured_at.value_or(std::chrono::system_clock::now()).time_since_epoch();
+		const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(timestamp);
+		const auto micros = std::chrono::duration_cast<std::chrono::microseconds>(timestamp - seconds);
+		const auto length = static_cast<std::uint32_t>(packet.size());
+		const std::array<std::uint32_t, 4> header{static_cast<std::uint32_t>(seconds.count()), static_cast<std::uint32_t>(micros.count()), length, length};
+		const auto header_bytes = std::as_bytes(std::span(header));
+		const auto record_size = header_bytes.size() + packet.size();
+		constexpr std::size_t MAX_RAW_BYTES = 256 * 1024 * 1024;
+
+		if (record_size > MAX_RAW_BYTES - written)
+		{
+			stopped = true;
+			return true;
+		}
+
+		record.resize(record_size);
+		std::memcpy(record.data(), header_bytes.data(), header_bytes.size());
+		std::memcpy(record.data() + header_bytes.size(), packet.data(), packet.size());
+		write(std::span(record));
+
+		return false;
+	}
+
+private:
+	void write(std::span<const std::byte> bytes)
+	{
+		DWORD count = 0;
+
+		if (!WriteFile(file.value, bytes.data(), static_cast<DWORD>(bytes.size()), &count, nullptr))
+		{
+			stopped = true;
+			recording_error = "Запись PCAP остановлена: ошибка Windows " + std::to_string(GetLastError()) + ".";
+
+			return;
+		}
+
+		if (count != bytes.size())
+		{
+			stopped = true;
+			recording_error = "Запись PCAP остановлена: файл записан не полностью.";
+
+			return;
+		}
+
+		written += count;
+	}
+
+	Handle file;
+	std::vector<std::byte> record;
+	std::size_t written = 0;
+	bool stopped = false;
+	std::string recording_error;
+};
+
+void show_recording_errors(const MessageLog &messages, const RawPacketLog &raw, dps::Overlay &overlay)
+{
+	std::string error = messages.error();
+
+	if (!raw.error().empty())
+	{
+		if (!error.empty())
+		{
+			error += '\n';
+		}
+
+		error += raw.error();
+	}
+
+	overlay.showRecordingError(std::move(error));
+}
+
+// The game executable name, XOR-obfuscated so the shipped binary carries no
+// contiguous wide literal for it; decoded once per scan at runtime.
+std::wstring game_exe_name()
+{
+	constexpr wchar_t encoded[] = {L'\x0e', L'\x16', L'\x74', L'\x3f', L'\x22', L'\x3f'};
+	std::wstring name(encoded, encoded + 6);
+
+	for (auto &ch : name)
+	{
+		ch ^= 0x5a;
+	}
+
+	return name;
+}
+
+DWORD game_pid()
+{
+	Handle snapshot(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
+
+	if (snapshot.value == INVALID_HANDLE_VALUE)
+	{
+		fail("Список процессов", GetLastError());
+	}
+
+	PROCESSENTRY32W entry{};
+	entry.dwSize = sizeof(entry);
+
+	if (!Process32FirstW(snapshot.value, &entry))
+	{
+		fail("Чтение списка процессов", GetLastError());
+	}
+
+	const std::wstring game_name = game_exe_name();
+	DWORD result = 0;
+
+	do
+	{
+		if (_wcsicmp(entry.szExeFile, game_name.c_str()) == 0)
+		{
+			if (result)
+			{
+				throw std::runtime_error("Найдено несколько подключений игры.\nОставьте один игровой клиент.");
+			}
+
+			result = entry.th32ProcessID;
+		}
+	} while (Process32NextW(snapshot.value, &entry));
+
+	if (GetLastError() != ERROR_NO_MORE_FILES)
+	{
+		fail("Чтение списка процессов", GetLastError());
+	}
+
+	return result; // 0 when the game is not running
+}
+
+std::vector<MIB_TCPROW_OWNER_PID> connections(DWORD pid)
+{
+	DWORD size = 0;
+	std::vector<std::uint8_t> storage;
+
+	for (unsigned attempt = 0; attempt < 8; ++attempt)
+	{
+		const auto error = GetExtendedTcpTable(storage.empty() ? nullptr : storage.data(),
+			&size,
+			TRUE,
+			AF_INET,
+			TCP_TABLE_OWNER_PID_CONNECTIONS,
+			0);
+
+		if (error == ERROR_INSUFFICIENT_BUFFER)
+		{
+			if (size > 64 * 1024 * 1024)
+			{
+				throw std::runtime_error("Превышен лимит таблицы TCP.");
+			}
+
+			storage.resize(size);
+			continue;
+		}
+
+		if (error != NO_ERROR)
+		{
+			fail("Чтение подключений", error);
+		}
+
+		const auto *table = reinterpret_cast<const MIB_TCPTABLE_OWNER_PID *>(storage.data());
+		std::vector<MIB_TCPROW_OWNER_PID> result;
+
+		for (DWORD i = 0; i < table->dwNumEntries; ++i)
+		{
+			if (table->table[i].dwOwningPid == pid && table->table[i].dwState == MIB_TCP_STATE_ESTAB)
+			{
+				result.push_back(table->table[i]);
+			}
+		}
+
+		return result;
+	}
+
+	throw std::runtime_error("Список подключений меняется.\nПовтор захвата...");
+}
+
+bool same_connection(const MIB_TCPROW_OWNER_PID &a, const MIB_TCPROW_OWNER_PID &b)
+{
+	return a.dwLocalAddr == b.dwLocalAddr && a.dwRemoteAddr == b.dwRemoteAddr && a.dwLocalPort == b.dwLocalPort && a.dwRemotePort == b.dwRemotePort && a.dwOwningPid == b.dwOwningPid;
+}
+
+// Describes the selected connection in the format packet.cpp expects.
+dps::Connection make_endpoint(const MIB_TCPROW_OWNER_PID &row)
+{
+	dps::Connection endpoint{};
+	std::memcpy(endpoint.local.data(), &row.dwLocalAddr, 4);
+	std::memcpy(endpoint.remote.data(), &row.dwRemoteAddr, 4);
+	endpoint.local_port = ntohs(static_cast<u_short>(row.dwLocalPort));
+	endpoint.remote_port = ntohs(static_cast<u_short>(row.dwRemotePort));
+
+	if (endpoint.local[0] == 127 || endpoint.remote[0] == 127)
+	{
+		throw std::runtime_error("Захват через loopback не поддерживается.");
+	}
+
+	return endpoint;
+}
+
+// Enables inbound capture of `row` on an already-created raw socket.
+void enable_raw_capture(SOCKET socket_value, const MIB_TCPROW_OWNER_PID &row)
+{
+	sockaddr_in local{};
+	local.sin_family = AF_INET;
+	local.sin_addr.S_un.S_addr = row.dwLocalAddr;
+
+	if (bind(socket_value, reinterpret_cast<const sockaddr *>(&local), sizeof(local)) == SOCKET_ERROR)
+	{
+		fail("Привязка сокета", WSAGetLastError());
+	}
+
+	// Match the Npcap kernel buffer: a boss fight floods the stream and a small
+	// socket buffer silently drops inbound packets before recv() ever sees them.
+	const int buffer_size = 64 * 1024 * 1024;
+	const DWORD timeout_ms = 100;
+
+	if (setsockopt(socket_value, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char *>(&buffer_size), sizeof(buffer_size)))
+	{
+		fail("Настройка буфера сокета", WSAGetLastError());
+	}
+
+	if (setsockopt(socket_value, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&timeout_ms), sizeof(timeout_ms)))
+	{
+		fail("Настройка таймаута сокета", WSAGetLastError());
+	}
+
+	DWORD mode = RCVALL_IPLEVEL;
+	DWORD returned = 0;
+
+	if (WSAIoctl(socket_value, SIO_RCVALL, &mode, sizeof(mode), nullptr, 0, &returned, nullptr, nullptr))
+	{
+		fail("Включение захвата", WSAGetLastError());
+	}
+}
+
+void disable_capture(SOCKET socket_value)
+{
+	DWORD mode = RCVALL_OFF;
+	DWORD returned = 0;
+
+	if (WSAIoctl(socket_value, SIO_RCVALL, &mode, sizeof(mode), nullptr, 0, &returned, nullptr, nullptr))
+	{
+		fail("Отключение захвата", WSAGetLastError());
+	}
+}
+
+double elapsed(Clock::time_point start)
+{
+	return std::chrono::duration<double>(Clock::now() - start).count();
+}
+
+struct CaptureSession
+{
+	MIB_TCPROW_OWNER_PID row{};
+	dps::Decoder decoder;
+	dps::TcpStream stream;
+	std::chrono::system_clock::time_point timestamp_origin = std::chrono::system_clock::now();
+	Clock::time_point steady_origin = Clock::now();
+	double last_packet_seconds = 0.0;
+
+	double packetSeconds(std::optional<std::chrono::system_clock::time_point> timestamp, Clock::time_point start)
+	{
+		const double now = elapsed(start);
+		double seconds = now;
+
+		if (timestamp)
+		{
+			seconds = std::chrono::duration<double>(steady_origin - start).count() +
+					  std::chrono::duration<double>(*timestamp - timestamp_origin).count();
+		}
+
+		// Host timestamps can jump with clock adjustments or arrive out of order.
+		// Keep the stream monotonic and prevent future/negative combat durations.
+		last_packet_seconds = std::clamp(seconds, last_packet_seconds, now);
+
+		return last_packet_seconds;
+	}
+};
+
+enum class CaptureResult
+{
+	RETRY,
+	NO_TRAFFIC,
+	DISCONNECTED,
+};
+
+CaptureResult decode_connection(dps::PacketSource &source, const dps::Connection &endpoint, dps::CaptureMode mode, Clock::time_point start, CaptureSession &session, dps::Overlay &overlay, dps::CombatSummary &previous, MessageLog &messages, RawPacketLog &raw)
+{
+	auto &decoder = session.decoder;
+	auto &stream = session.stream;
+	stream.restart();
+	dps::FrameDecoder frames;
+	std::array<std::uint8_t, 65535> buffer{};
+	auto next_repaint = start;
+	auto next_connection_check = start;
+	auto last_packet = Clock::now();
+	bool captured = false;
+	bool decoded = false;
+	std::vector<std::uint8_t> chunk;
+	std::vector<dps::Frame> out;
+
+	while (!overlay.closed())
+	{
+		// A mode switch tears down this source: the outer loop rebuilds it with
+		// the newly selected backend.
+		if (overlay.captureMode() != mode)
+		{
+			return CaptureResult::RETRY;
+		}
+
+		const std::size_t length = source.receive(buffer);
+		const auto captured_at = length ? source.captureTimestamp() : std::nullopt;
+		const double packet_seconds = length ? session.packetSeconds(captured_at, start) : elapsed(start);
+
+		if (length != 0)
+		{
+			const auto received = std::span(buffer).first(length);
+			const auto packet = dps::parseInbound(received, endpoint);
+
+			if (packet.status != dps::PacketStatus::IGNORED && raw.writePacket(received, captured_at))
+			{
+				messages.captureEvent("raw limit", "256 MiB size limit reached");
+			}
+
+			if (packet.status == dps::PacketStatus::MALFORMED)
+			{
+				throw std::runtime_error("Повреждён или обрезан пакет игры.\nДанные захвачены не полностью.");
+			}
+
+			if (packet.status == dps::PacketStatus::FRAGMENTED)
+			{
+				throw std::runtime_error("Получен фрагментированный пакет игры.\nСборка фрагментов IPv4 не поддерживается.");
+			}
+
+			if (packet.status == dps::PacketStatus::ACCEPTED)
+			{
+				if (!captured)
+				{
+					// A valid game packet proves capture works even without a Windows allow rule.
+					overlay.clearError(RAW_NO_TRAFFIC_MESSAGE);
+				}
+
+				captured = true;
+				last_packet = Clock::now();
+
+				if (packet.flags & 0x02)
+				{
+					return CaptureResult::DISCONNECTED;
+				}
+
+				const double seconds = packet_seconds;
+				chunk.clear();
+				stream.feed(packet.sequence, packet.payload, chunk, seconds);
+
+				if (!chunk.empty())
+				{
+					out.clear();
+					std::exception_ptr framing_error;
+
+					try
+					{
+						frames.feed(chunk, out);
+					} catch (const std::runtime_error &)
+					{
+						framing_error = std::current_exception();
+					}
+
+					messages.writeFrames(out);
+
+					for (const auto &frame : out)
+					{
+						try
+						{
+							const bool had_combat = decoder.hasCombat();
+							decoder.onMessage(frame.opcode, frame.body, seconds);
+
+							if (had_combat && !decoder.hasCombat())
+							{
+								previous = {};
+							}
+						} catch (...)
+						{
+							// A full combat or name table would fail again if retained.
+							if (auto summary = decoder.summary(seconds, false); summary.started)
+							{
+								previous = std::move(summary);
+							}
+
+							decoder = {};
+							throw;
+						}
+					}
+
+					if (framing_error)
+					{
+						std::rethrow_exception(framing_error);
+					}
+
+					if (!decoded && !out.empty())
+					{
+						decoded = true;
+						overlay.showError("");
+					}
+				}
+
+				if (packet.flags & 0x05)
+				{
+					return CaptureResult::DISCONNECTED;
+				}
+			}
+		}
+
+		const auto now = Clock::now();
+		stream.tick(packet_seconds);
+
+		if (now - last_packet >= CAPTURE_TIMEOUT)
+		{
+			return captured ? CaptureResult::RETRY : CaptureResult::NO_TRAFFIC;
+		}
+
+		if (now >= next_repaint)
+		{
+			show_recording_errors(messages, raw, overlay);
+
+			// Manual reset: drop the in-flight combat and the retained snapshot
+			// so the meter clears until the next hit.
+			if (overlay.consumeReset())
+			{
+				decoder.clear();
+				previous = {};
+			}
+
+			// Target cycle: move the displayed target to the next one in the
+			// roster; damage/healing counting for all targets continues.
+			if (overlay.consumeCycle())
+			{
+				decoder.cycle_target();
+			}
+
+			const auto summary = decoded ? decoder.summary(elapsed(start)) : dps::CombatSummary{};
+			overlay.update(summary.started ? summary : previous);
+			next_repaint = now + REPAINT_EVERY;
+		}
+
+		if (now >= next_connection_check)
+		{
+			const auto &row = session.row;
+			const auto active = connections(row.dwOwningPid);
+
+			if (std::none_of(active.begin(), active.end(), [&](const auto &item) {
+				return same_connection(row, item);
+			}))
+			{
+				return CaptureResult::DISCONNECTED;
+			}
+
+			next_connection_check = now + std::chrono::seconds(1);
+		}
+	}
+
+	return CaptureResult::RETRY;
+}
+
+int run(const Options &options, dps::Overlay &overlay)
+{
+	MessageLog messages(options.messages);
+	RawPacketLog raw(options.raw);
+	Winsock winsock;
+	dps::CombatSummary last_summary;
+	std::optional<CaptureSession> session;
+	const auto start = Clock::now();
+	const auto configure_raw_firewall = [&]() {
+		if (!dps::ensureFirewallRule())
+		{
+			messages.captureEvent("firewall error", "Cannot configure Windows Firewall. Trying capture with existing settings.");
+		}
+	};
+
+	// Startup-only fallback: when the stored backend is Npcap but Npcap is not
+	// installed, switch to the raw socket and persist the change. A later manual
+	// switch back to Npcap is never auto-reverted.
+	if (overlay.captureMode() == dps::CaptureMode::Npcap && !dps::npcapAvailable())
+	{
+		overlay.setCaptureMode(dps::CaptureMode::RawSocket);
+	}
+
+	dps::CaptureMode active_mode = overlay.captureMode();
+
+	// Configure Windows directly, but let incoming packets decide whether capture works.
+	if (active_mode == dps::CaptureMode::RawSocket)
+	{
+		configure_raw_firewall();
+	}
+
+	while (!overlay.closed())
+	{
+		// A reset between capture attempts must also clear the suspended combat.
+		if (overlay.consumeReset())
+		{
+			if (session)
+			{
+				session->decoder.clear();
+			}
+
+			last_summary = {};
+			overlay.update(last_summary);
+		}
+
+		// Mode switch: rebuild the source with the new backend on this pass.
+		if (const dps::CaptureMode current_mode = overlay.captureMode(); current_mode != active_mode)
+		{
+			active_mode = current_mode;
+			session.reset();
+			last_summary = {};
+			overlay.clearError(RAW_NO_TRAFFIC_MESSAGE);
+
+			if (active_mode == dps::CaptureMode::RawSocket)
+			{
+				configure_raw_firewall();
+			}
+
+			overlay.update(last_summary);
+		}
+
+		auto result = CaptureResult::RETRY;
+
+		try
+		{
+			const DWORD pid = game_pid();
+			auto rows = pid ? connections(pid) : std::vector<MIB_TCPROW_OWNER_PID>{};
+			std::erase_if(rows, [&](const auto &row) {
+				return ntohs(static_cast<u_short>(row.dwRemotePort)) != options.port;
+			});
+
+			if (session && std::none_of(rows.begin(), rows.end(), [&](const auto &row) {
+				return same_connection(session->row, row);
+			}))
+			{
+				session.reset();
+			}
+
+			if (rows.size() == 1)
+			{
+				if (!session)
+				{
+					session.emplace();
+					session->row = rows.front();
+				}
+
+				const dps::Connection endpoint = make_endpoint(session->row);
+
+				if (active_mode == dps::CaptureMode::RawSocket)
+				{
+					Socket socket;
+					enable_raw_capture(socket.value, session->row);
+					RawSocketSource source(socket.value);
+					messages.captureEvent("begin", "raw socket");
+					result = decode_connection(source, endpoint, active_mode, start, *session, overlay, last_summary, messages, raw);
+					disable_capture(socket.value);
+				} else
+				{
+					auto source = dps::openNpcap(endpoint);
+					messages.captureEvent("begin", "npcap");
+					result = decode_connection(*source, endpoint, active_mode, start, *session, overlay, last_summary, messages, raw);
+				}
+
+				const auto end_reason = result == CaptureResult::DISCONNECTED ? "connection closed" : overlay.closed() ? "overlay closed"
+																													   : "packet timeout";
+				messages.captureEvent("end", end_reason);
+
+				if (result == CaptureResult::NO_TRAFFIC)
+				{
+					if (active_mode == dps::CaptureMode::RawSocket)
+					{
+						configure_raw_firewall();
+						overlay.showError(RAW_NO_TRAFFIC_MESSAGE);
+					} else
+					{
+						overlay.showError("Нет данных от игры.");
+					}
+				}
+			}
+		} catch (const std::exception &error)
+		{
+			const auto *npcap_error = dynamic_cast<const dps::NpcapError *>(&error);
+			std::string detail = npcap_error ? npcap_error->userMessage() : error.what();
+
+			try
+			{
+				messages.captureEvent("error", error.what());
+			} catch (const std::exception &log_error)
+			{
+				detail += '\n';
+				detail += log_error.what();
+			}
+
+			overlay.showError(std::move(detail));
+		}
+
+		if (session)
+		{
+			if (auto summary = session->decoder.summary(elapsed(start), false); summary.started)
+			{
+				last_summary = std::move(summary);
+			}
+
+			if (result == CaptureResult::DISCONNECTED)
+			{
+				session.reset();
+			}
+		}
+
+		show_recording_errors(messages, raw, overlay);
+		overlay.update(last_summary);
+
+		for (int i = 0; i < 10 && !overlay.closed(); ++i)
+		{
+			Sleep(100);
+		}
+	}
+
+	return 0;
+}
+
+}
+
+int main(int argc, char **argv)
+{
+	// Single-instance guard: a second copy finds the mutex already held and exits
+	// silently. The handle stays open until the process ends, releasing the mutex.
+	Handle single_instance(CreateMutexW(nullptr, FALSE, single_instance_mutex_name().c_str()));
+
+	if (!single_instance.value || GetLastError() == ERROR_ALREADY_EXISTS)
+	{
+		return 0;
+	}
+
+	try
+	{
+		Options options;
+		try
+		{
+			options = parse_options(argc, argv);
+		} catch (const std::exception &error)
+		{
+			// A bad command line surfaces through the overlay like any other error,
+			// so the message is visible instead of lost to the debugger.
+			dps::Overlay overlay;
+			overlay.showError(error.what());
+
+			while (!overlay.closed())
+			{
+				Sleep(100);
+			}
+
+			return 1;
+		}
+
+		dps::Overlay overlay;
+		try
+		{
+			if (!has_administrator_rights())
+			{
+				throw std::runtime_error("Запустите оверлей от имени администратора.");
+			}
+
+			return run(options, overlay);
+		} catch (const std::exception &error)
+		{
+			overlay.showError(error.what());
+
+			while (!overlay.closed())
+			{
+				Sleep(100);
+			}
+		}
+	} catch (const std::exception &error)
+	{
+		// The overlay itself failed, so there is no application window for the error.
+		OutputDebugStringA(error.what());
+	}
+
+	return 1;
+}
+
+int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
+{
+	int count = 0;
+	auto **wide = CommandLineToArgvW(GetCommandLineW(), &count);
+
+	if (!wide)
+	{
+		return 1;
+	}
+
+	std::vector<std::string> arguments;
+	arguments.reserve(static_cast<std::size_t>(count));
+
+	for (int i = 0; i < count; ++i)
+	{
+		const int size = WideCharToMultiByte(CP_UTF8, 0, wide[i], -1, nullptr, 0, nullptr, nullptr);
+
+		if (!size)
+		{
+			LocalFree(wide);
+			return 1;
+		}
+
+		std::string value(static_cast<std::size_t>(size), '\0');
+		WideCharToMultiByte(CP_UTF8, 0, wide[i], -1, value.data(), size, nullptr, nullptr);
+		value.pop_back();
+		arguments.push_back(std::move(value));
+	}
+
+	LocalFree(wide);
+
+	std::vector<char *> argv;
+
+	for (auto &argument : arguments)
+	{
+		argv.push_back(argument.data());
+	}
+
+	return main(count, argv.data());
+}

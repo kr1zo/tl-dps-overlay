@@ -1,0 +1,21 @@
+#include "resource.h"
+
+IDR_FONT RCDATA "DroidSansMono.ttf"
+
+IDI_APPICON ICON "app.ico"
+
+IDR_WEAPON_DAGGER RCDATA "weapon-1.png"
+IDR_WEAPON_SWORD RCDATA "weapon-2.png"
+IDR_WEAPON_SWORD2H RCDATA "weapon-3.png"
+IDR_WEAPON_STAFF RCDATA "weapon-4.png"
+IDR_WEAPON_BOW RCDATA "weapon-5.png"
+IDR_WEAPON_CROSSBOW RCDATA "weapon-6.png"
+IDR_WEAPON_WAND RCDATA "weapon-7.png"
+IDR_WEAPON_SPEAR RCDATA "weapon-8.png"
+
+IDR_SKULL RCDATA "skull.png"
+IDR_HP_LIQUID RCDATA "hp-liquid.png"
+
+IDR_RANK_GOLD RCDATA "rank-1.png"
+IDR_RANK_SILVER RCDATA "rank-2.png"
+IDR_RANK_BRONZE RCDATA "rank-3.png"
