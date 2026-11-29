@@ -51,6 +51,10 @@ constexpr UINT AMBIENT_FRAME_MS = 50;
 constexpr UINT IDLE_FRAME_MS = 100;
 constexpr double ROW_MOVE_SECONDS = 0.22;
 constexpr double NUMBER_SECONDS = 0.18;
+// Keep the visual pace proportional when the result's visible lifetime changes.
+constexpr double DEFENSE_FLASH_SECONDS = DEFENSE_RESULT_SECONDS * 0.5;
+constexpr double DEFENSE_FLASH_HOLD_SECONDS = DEFENSE_FLASH_SECONDS * 0.36;
+constexpr double DEFENSE_GLINT_SECONDS = 1.4;
 constexpr double BUTTON_PRESS_SECONDS = 0.18;
 constexpr double DPS_TREND_SAMPLE_SECONDS = 1.0;
 constexpr double DPS_COLOR_SECONDS = 0.35;
@@ -793,6 +797,18 @@ private:
 	std::map<ARGB, std::unique_ptr<Bitmap>> colors;
 };
 
+void draw_soft_glint(Graphics &g, const RectF &area, float center, float width, float slant, Color peak)
+{
+	const float left = center - width * 0.5f;
+	const float slope = slant / area.Height;
+	const float dx = width / (1.0f + slope * slope);
+	// Align the gradient perpendicular to the slanted band so both edges fade to zero.
+	LinearGradientBrush light(PointF(left, area.Y), PointF(left + dx, area.Y + dx * slope), Color(0, peak.GetR(), peak.GetG(), peak.GetB()), peak);
+	light.SetBlendBellShape(0.5f);
+	const PointF band[] = {{left, area.Y}, {left + width, area.Y}, {left + width - slant, area.GetBottom()}, {left - slant, area.GetBottom()}};
+	g.FillPolygon(&light, band, 4);
+}
+
 void draw_bar_glint(Graphics &g, const RectF &bar, float fraction, double phase)
 {
 	if (fraction <= 0.0f || phase >= GLINT_SWEEP_SECONDS)
@@ -808,16 +824,78 @@ void draw_bar_glint(Graphics &g, const RectF &bar, float fraction, double phase)
 	const GraphicsState saved = g.Save();
 	g.SetClip(&shape, CombineModeIntersect);
 	g.SetClip(RectF(bar.X, bar.Y, filled_width, bar.Height), CombineModeIntersect);
-	const PointF band[] = {{x, bar.Y}, {x + BAND_WIDTH, bar.Y}, {x + BAND_WIDTH - 6.0f, bar.GetBottom()}, {x - 6.0f, bar.GetBottom()}};
-	const SolidBrush sheen(Color(65, 255, 255, 255));
-	g.FillPolygon(&sheen, band, 4);
-	const PointF core[] = {{x + 8.0f, bar.Y}, {x + 16.0f, bar.Y}, {x + 10.0f, bar.GetBottom()}, {x + 2.0f, bar.GetBottom()}};
-	const SolidBrush highlight(Color(70, 255, 255, 255));
-	g.FillPolygon(&highlight, core, 4);
+	draw_soft_glint(g, bar, x + BAND_WIDTH * 0.5f, BAND_WIDTH, 6.0f, Color(108, 255, 255, 255));
 	g.Restore(saved);
 }
 
-void draw_contributions(Graphics &g, const FontFamily *family, const CasterStat &stat, std::uint64_t total_damage, std::uint64_t total_healing, Color player_color, float row_y, NumericAtlas &numbers, double glint_phase)
+void draw_defense_glass(Graphics &g, float row_y, const DefenseIndicator &indicator)
+{
+	if (indicator.remaining <= 0.0)
+	{
+		return;
+	}
+
+	const bool active = indicator.phase == DefensePhase::ACTIVE;
+	const bool broken = indicator.phase == DefensePhase::BROKEN;
+	const bool perfect = indicator.phase == DefensePhase::PERFECT;
+	const double age = indicator.age;
+	const double flash = active ? 0.0 : std::pow(std::max(0.0, 1.0 - std::max(0.0, age - DEFENSE_FLASH_HOLD_SECONDS) / (DEFENSE_FLASH_SECONDS - DEFENSE_FLASH_HOLD_SECONDS)), 2.0);
+	const float name_x = NAME_X + 2 * WEAPON_ICON + WEAPON_GAP + ICON_NAME_GAP;
+	const RectF pane(name_x, row_y + 2.0f, NAME_X + NAME_W - name_x, ROW_HEIGHT - 4.0f);
+	const auto tint = [&](double alpha, bool pale = false) {
+		const BYTE visible_alpha = static_cast<BYTE>(std::clamp(alpha, 0.0, 255.0));
+
+		if (perfect)
+		{
+			return Color(visible_alpha, Q_INDICATOR_VIOLET.GetR(), Q_INDICATOR_VIOLET.GetG(), Q_INDICATOR_VIOLET.GetB());
+		}
+
+		if (broken)
+		{
+			return Color(visible_alpha, 255, 35, 26);
+		}
+
+		return Color(visible_alpha, 255, pale ? 248 : 213, pale ? 204 : 103);
+	};
+	GraphicsPath shape;
+	rounded_rect(shape, RectF(pane.X + 0.5f, pane.Y + 0.5f, pane.Width - 1.0f, pane.Height - 1.0f), 4.0f);
+	const GraphicsState saved = g.Save();
+	g.SetClip(pane, CombineModeIntersect);
+	g.SetClip(&shape, CombineModeIntersect);
+
+	const double base_alpha = perfect ? 128.0 : (active ? 112.0 : 88.0);
+	const double flash_alpha = broken ? 60.0 : (perfect ? 70.0 : 80.0);
+	const SolidBrush glass(tint(base_alpha + flash_alpha * flash));
+	g.FillPath(&glass, &shape);
+	const SolidBrush upper(tint(23.0 + 22.0 * flash, true));
+	g.FillRectangle(&upper, pane.X, pane.Y, pane.Width, pane.Height * 0.44f);
+
+	// A continuous reflection reverses direction instead of resetting offscreen.
+	const float sweep = static_cast<float>((1.0 - std::cos(age * 2.0 * 3.141592653589793 / DEFENSE_GLINT_SECONDS)) * 0.5);
+	constexpr float REFLECTION_HALF_WIDTH = 22.0f;
+	constexpr float REFLECTION_SLANT = 13.0f;
+	const float x = pane.X + REFLECTION_HALF_WIDTH + REFLECTION_SLANT + sweep * (pane.Width - 2.0f * REFLECTION_HALF_WIDTH - REFLECTION_SLANT);
+
+	const Color reflection = perfect ? Color(120, 240, 211, 255) : tint(100.0, true);
+	draw_soft_glint(g, pane, x, 2.0f * REFLECTION_HALF_WIDTH, REFLECTION_SLANT, reflection);
+	// Separate spectral fringes from the bright core so the colors remain visible.
+	// Compensate for the impact overlay that dims the result's spectral colors.
+	const double spectrum_gain = active ? 1.0 : 1.35 + 0.45 * flash;
+	draw_soft_glint(g, pane, x - 14.0f, 20.0f, REFLECTION_SLANT, Color(static_cast<BYTE>(65.0 * spectrum_gain), 255, 85, 115));
+	draw_soft_glint(g, pane, x, 18.0f, REFLECTION_SLANT, Color(static_cast<BYTE>(40.0 * spectrum_gain), 95, 255, 140));
+	draw_soft_glint(g, pane, x + 14.0f, 20.0f, REFLECTION_SLANT, Color(static_cast<BYTE>(65.0 * spectrum_gain), 95, 145, 255));
+
+	if (flash > 0.0)
+	{
+		const double impact_alpha = broken ? 150.0 : (perfect ? 125.0 : 165.0);
+		const SolidBrush impact(tint(impact_alpha * flash, !broken));
+		g.FillPath(&impact, &shape);
+	}
+
+	g.Restore(saved);
+}
+
+void draw_contributions(Graphics &g, const FontFamily *family, const CasterStat &stat, std::uint64_t total_damage, std::uint64_t total_healing, Color player_color, float row_y, NumericAtlas &numbers, double glint_phase, double damage_share)
 {
 	const RectF damage_bar(static_cast<float>(BAR_X), row_y + BAR_LABEL_H, static_cast<float>(BAR_W), static_cast<float>(BAR_H));
 	const RectF heal_bar(damage_bar.X, damage_bar.Y + BAR_H + BAR_GAP, damage_bar.Width, damage_bar.Height);
@@ -833,7 +911,7 @@ void draw_contributions(Graphics &g, const FontFamily *family, const CasterStat 
 
 	numbers.draw(g, compact_value(stat.damage), family, damage_text, damage_label, StringAlignmentNear);
 
-	const std::wstring damage_percentage = std::to_wstring(std::lround(damage_fraction * 100.0f)) + L'%';
+	const std::wstring damage_percentage = std::to_wstring(std::lround(damage_share * 100.0)) + L'%';
 	numbers.draw(g, damage_percentage, family, damage_text, percent_label, StringAlignmentNear, DAMAGE_PERCENT_SIZE);
 
 	if (stat.healing > 0)
@@ -1724,6 +1802,7 @@ struct OverlayAnimation
 		AnimatedValue damage;
 		AnimatedValue healing;
 		AnimatedValue dps;
+		AnimatedValue damage_share;
 		AnimatedValue dps_trend;
 		double sampled_dps = 0.0;
 		double dps_sampled_at = -1.0;
@@ -1731,9 +1810,24 @@ struct OverlayAnimation
 		std::unique_ptr<Bitmap> image;
 	};
 
+	struct IconGlint
+	{
+		std::vector<std::uint8_t> alpha;
+		std::vector<std::uint32_t> pixels;
+		// This bitmap references pixels; destroy it before releasing the buffer.
+		std::unique_ptr<Bitmap> image;
+	};
+
+	std::map<Bitmap *, IconGlint> icon_glints;
 	std::map<CasterKey, Row> rows;
 	NumericAtlas numbers;
+	std::wstring measured_message;
+	int message_content_height = 0;
+	int message_height = 0;
 	AnimatedValue hp;
+	AnimatedValue elapsed;
+	AnimatedValue reset_countdown;
+	bool countdown_visible = false;
 	AnimatedValue damage;
 	AnimatedValue healing;
 	std::uint64_t target = 0;
@@ -1894,27 +1988,64 @@ void draw_liquid(Graphics &g, Bitmap *liquid, Bitmap *muted_liquid, const RectF 
 	g.DrawPath(&border, &shape);
 }
 
-// The highlight is clipped by the original icon alpha, never a glowing square.
-void draw_icon_glint(Graphics &g, Bitmap *icon, int x, int y, int size, double phase)
+// Multiply the smooth highlight by the PNG alpha, keeping transparent holes intact.
+void draw_icon_glint(Graphics &g, Bitmap *icon, int x, int y, int size, double phase, OverlayAnimation &visual)
 {
 	if (!icon || phase >= GLINT_SWEEP_SECONDS)
 	{
 		return;
 	}
 
-	const float sweep = static_cast<float>(phase / GLINT_SWEEP_SECONDS) * (size + 18) - 10.0f;
-	ColorMatrix white = {};
-	white.m[3][3] = 0.45f;
-	white.m[4][0] = white.m[4][1] = white.m[4][2] = white.m[4][4] = 1.0f;
-	ImageAttributes tint;
-	tint.SetColorMatrix(&white);
-	const GraphicsState saved = g.Save();
-	const PointF points[] = {{x + sweep, static_cast<float>(y)}, {x + sweep + 6.0f, static_cast<float>(y)}, {x + sweep - 3.0f, static_cast<float>(y + size)}, {x + sweep - 9.0f, static_cast<float>(y + size)}};
-	GraphicsPath band;
-	band.AddPolygon(points, 4);
-	g.SetClip(&band, CombineModeIntersect);
-	g.DrawImage(icon, Rect(x, y, size, size), 0, 0, static_cast<int>(icon->GetWidth()), static_cast<int>(icon->GetHeight()), UnitPixel, &tint);
-	g.Restore(saved);
+	auto &cache = visual.icon_glints[icon];
+
+	if (!cache.image || cache.image->GetWidth() != static_cast<UINT>(size))
+	{
+		OverlayAnimation::IconGlint prepared;
+		prepared.pixels.assign(static_cast<std::size_t>(size) * size, 0);
+		prepared.image = std::make_unique<Bitmap>(size, size, size * 4, PixelFormat32bppPARGB, reinterpret_cast<BYTE *>(prepared.pixels.data()));
+
+		if (prepared.image->GetLastStatus() != Ok)
+		{
+			throw std::runtime_error("Icon glint bitmap allocation failed");
+		}
+
+		{
+			Graphics mask(prepared.image.get());
+
+			if (mask.DrawImage(icon, 0, 0, size, size) != Ok)
+			{
+				throw std::runtime_error("Icon glint mask rendering failed");
+			}
+		}
+
+		prepared.alpha.resize(prepared.pixels.size());
+
+		for (std::size_t i = 0; i < prepared.pixels.size(); ++i)
+		{
+			prepared.alpha[i] = static_cast<std::uint8_t>(prepared.pixels[i] >> 24);
+		}
+
+		// Publish only a complete mask; the old bitmap must release its buffer first.
+		cache.image.reset();
+		cache = std::move(prepared);
+	}
+
+	const double sweep = phase / GLINT_SWEEP_SECONDS * (size + 18) - 7.0;
+	const double sigma = size * 0.16;
+
+	for (int row = 0; row < size; ++row)
+	{
+		for (int column = 0; column < size; ++column)
+		{
+			const auto index = static_cast<std::size_t>(row) * size + column;
+			const double distance = (column + 0.5 - sweep + 9.0 * (row + 0.5) / size) / sigma;
+			const auto alpha = static_cast<std::uint32_t>(cache.alpha[index] * 0.45 * std::exp(-0.5 * distance * distance) + 0.5);
+			// White in premultiplied ARGB has the same value in all four channels.
+			cache.pixels[index] = alpha * 0x01010101u;
+		}
+	}
+
+	g.DrawImage(cache.image.get(), x, y, size, size);
 }
 
 void cache_row_identity(OverlayAnimation::Row &row, const CasterKey &caster, int rank, const CombatSummary &summary, const FontFamily *family, Bitmap *const *icons, Bitmap *const *rank_icons)
@@ -2584,6 +2715,12 @@ void Overlay::render_frame()
 			summary.target_q_attack = summary.target_q_attack && summary.target_cast_remaining > 0.0;
 		}
 
+		for (auto &[key, defense] : summary.caster_defenses)
+		{
+			defense.age += age;
+			defense.remaining = std::max(0.0, defense.remaining - age);
+		}
+
 		error = error_text;
 		recording = recording_error;
 	}
@@ -2633,22 +2770,38 @@ void Overlay::render_frame()
 								  : utf8_to_wide(error);
 	const std::wstring message = overlay_message(body, include_periodic_damage && candidates >= 2, mode.load(std::memory_order_relaxed), recording, candidates > 12);
 
-	int message_height = 0;
+	auto &visual = *animation;
+	int message_height = visual.message_height;
 
-	if (!message.empty())
+	// Measuring unchanged warnings needs a screen DC and GDI+ text layout every frame.
+	if (message != visual.measured_message || content_height != visual.message_content_height)
 	{
-		const HDC screen = GetDC(nullptr);
+		message_height = 0;
+		bool measured = true;
+
+		if (!message.empty())
 		{
-			Graphics measure(screen);
-			Font font(font_family, TEXT_SIZE, TEXT_STYLE, UnitPixel);
-			StringFormat fmt; // default: word wrap
-			RectF layout(0.0f, 0.0f, static_cast<float>(WIDTH - 2 * MARGIN), 10000.0f);
-			RectF bounds;
-			measure.MeasureString(message.c_str(), -1, &font, layout, &fmt, &bounds);
-			const int text_height = static_cast<int>(std::ceil(bounds.Height + 2 * MESSAGE_INSET));
-			message_height = std::clamp(text_height, ROW_HEIGHT, content_height);
+			const HDC screen = GetDC(nullptr);
+			{
+				Graphics measure(screen);
+				Font font(font_family, TEXT_SIZE, TEXT_STYLE, UnitPixel);
+				StringFormat fmt; // default: word wrap
+				RectF layout(0.0f, 0.0f, static_cast<float>(WIDTH - 2 * MARGIN), 10000.0f);
+				RectF bounds;
+				measured = measure.MeasureString(message.c_str(), -1, &font, layout, &fmt, &bounds) == Ok;
+				const int text_height = static_cast<int>(std::ceil(bounds.Height + 2 * MESSAGE_INSET));
+				message_height = std::clamp(text_height, ROW_HEIGHT, content_height);
+			}
+			ReleaseDC(nullptr, screen);
 		}
-		ReleaseDC(nullptr, screen);
+
+		// A transient GDI+ failure must be retried rather than retained in the cache.
+		if (measured)
+		{
+			visual.measured_message = message;
+			visual.message_content_height = content_height;
+			visual.message_height = message_height;
+		}
 	}
 
 	const int players = std::min(candidates, (content_height - message_height) / ROW_HEIGHT);
@@ -2697,7 +2850,6 @@ void Overlay::render_frame()
 	}
 
 	const double now = animation_seconds();
-	auto &visual = *animation;
 	const bool changed_damage_view = visual.include_periodic_damage != include_periodic_damage;
 	const bool reset_animation = !summary.started || visual.target != summary.target_id || (!changed_damage_view && summary.total_damage < visual.last_damage);
 	const bool reset_rows = reset_animation || changed_damage_view;
@@ -2721,7 +2873,10 @@ void Overlay::render_frame()
 	visual.damage.set(static_cast<double>(summary.total_damage), now, NUMBER_SECONDS, reset_rows);
 	visual.healing.set(static_cast<double>(summary.total_healing), now, NUMBER_SECONDS, reset_animation);
 	visual.hp.set(static_cast<double>(summary.target_hp), now, NUMBER_SECONDS, reset_animation || summary.target_hp == 0);
-	bool transitioning = visual.damage.active(now) || visual.healing.active(now) || visual.hp.active(now);
+	visual.elapsed.set(summary.elapsed, now, NUMBER_SECONDS, reset_animation);
+	visual.reset_countdown.set(summary.reset_countdown, now, NUMBER_SECONDS, reset_animation || !visual.countdown_visible || summary.reset_countdown == 0);
+	visual.countdown_visible = summary.reset_countdown > 0;
+	bool transitioning = visual.damage.active(now) || visual.healing.active(now) || visual.hp.active(now) || visual.elapsed.active(now) || visual.reset_countdown.active(now);
 	bool moving = false;
 
 	for (int rank = 0; rank < players; ++rank)
@@ -2733,8 +2888,9 @@ void Overlay::render_frame()
 		row.damage.set(static_cast<double>(stat.damage), now, NUMBER_SECONDS, stat.stale || stat.stopped);
 		row.healing.set(static_cast<double>(stat.healing), now, NUMBER_SECONDS, stat.stale || stat.stopped);
 		row.dps.set(stat.dps, now, NUMBER_SECONDS, stat.stale || stat.stopped);
+		row.damage_share.set(share_fraction(stat.damage, summary.total_damage), now, NUMBER_SECONDS);
 		update_dps_trend(row, stat.dps, now, stat.stale || stat.stopped);
-		transitioning = transitioning || row.position.active(now) || row.damage.active(now) || row.healing.active(now) || row.dps.active(now) || row.dps_trend.active(now);
+		transitioning = transitioning || row.position.active(now) || row.damage.active(now) || row.healing.active(now) || row.dps.active(now) || row.damage_share.active(now) || row.dps_trend.active(now);
 		moving = moving || row.position.active(now);
 		cache_row_identity(row, key, rank + 1, summary, font_family, weapon_icons, rank_icons);
 	}
@@ -2768,7 +2924,12 @@ void Overlay::render_frame()
 	const bool button_feedback = std::any_of(visual.button_pressed_at.begin(), visual.button_pressed_at.end(), [&](double pressed_at) {
 		return now - pressed_at < BUTTON_PRESS_SECONDS;
 	});
-	moving = moving || q_ripple || button_feedback;
+	const bool defense_effect = std::any_of(order.begin(), order.begin() + players, [&](const CasterKey &key) {
+		const auto defense = summary.caster_defenses.find(key);
+
+		return defense != summary.caster_defenses.end() && defense->second.remaining > 0.0;
+	});
+	moving = moving || q_ripple || button_feedback || defense_effect;
 	const UINT frame_ms = moving ? FAST_FRAME_MS : (ambient || transitioning ? AMBIENT_FRAME_MS : IDLE_FRAME_MS);
 
 	if (frame_ms != visual.frame_ms)
@@ -2835,7 +2996,7 @@ void Overlay::render_frame()
 				}
 			}
 
-			draw_target_line(g, target.c_str(), summary.elapsed, font_family);
+			draw_target_line(g, target.c_str(), visual.elapsed.value(now), font_family);
 
 			if (show_cycle)
 			{
@@ -2907,12 +3068,18 @@ void Overlay::render_frame()
 				const float row_y = std::round(static_cast<float>(y + row.position.value(now)));
 				const Color player_color = rank_color(index + 1);
 
+				if (const auto defense = summary.caster_defenses.find(caster); defense != summary.caster_defenses.end())
+				{
+					draw_defense_glass(g, row_y, defense->second);
+				}
+
 				g.DrawImage(row.image.get(), 0, static_cast<int>(row_y), BAR_X, ROW_HEIGHT);
+
 				CasterStat displayed = stat;
 				displayed.damage = animated_count(row.damage, stat.damage, now);
 				displayed.healing = animated_count(row.healing, stat.healing, now);
 				const double phase = ambient ? std::fmod(visual.ambient_time + static_cast<double>(caster.entity_id % 17) * 0.31, GLINT_PERIOD_SECONDS) : GLINT_PERIOD_SECONDS;
-				draw_contributions(g, font_family, displayed, displayed_damage, displayed_healing, player_color, row_y, visual.numbers, phase);
+				draw_contributions(g, font_family, displayed, displayed_damage, displayed_healing, player_color, row_y, visual.numbers, phase, row.damage_share.value(now));
 				const auto dps_value = animated_count(row.dps, rounded_count(stat.dps), now);
 				visual.numbers.draw(g, compact_value(dps_value) + L"/s", font_family, dps_trend_color(row.dps_trend.value(now)), RectF(DPS_X, row_y, DPS_W, ROW_HEIGHT), StringAlignmentFar);
 
@@ -2923,12 +3090,12 @@ void Overlay::render_frame()
 					if (identity.rank >= 1 && identity.rank <= 3)
 					{
 						const int rank_y = static_cast<int>(row_y) + (ROW_HEIGHT - RANK_ICON_SIZE) / 2;
-						draw_icon_glint(g, rank_icons[identity.rank - 1], RANK_X + (RANK_W - RANK_ICON_SIZE) / 2, rank_y, RANK_ICON_SIZE, phase);
+						draw_icon_glint(g, rank_icons[identity.rank - 1], RANK_X + (RANK_W - RANK_ICON_SIZE) / 2, rank_y, RANK_ICON_SIZE, phase, visual);
 					}
 
 					const int icon_y = static_cast<int>(row_y) + (ROW_HEIGHT - WEAPON_ICON) / 2;
-					draw_icon_glint(g, weapon_icons[identity.first_weapon], NAME_X, icon_y, WEAPON_ICON, phase);
-					draw_icon_glint(g, weapon_icons[identity.second_weapon], NAME_X + WEAPON_ICON + WEAPON_GAP, icon_y, WEAPON_ICON, phase < 0.08 ? GLINT_PERIOD_SECONDS : phase - 0.08);
+					draw_icon_glint(g, weapon_icons[identity.first_weapon], NAME_X, icon_y, WEAPON_ICON, phase, visual);
+					draw_icon_glint(g, weapon_icons[identity.second_weapon], NAME_X + WEAPON_ICON + WEAPON_GAP, icon_y, WEAPON_ICON, phase < 0.08 ? GLINT_PERIOD_SECONDS : phase - 0.08, visual);
 				}
 			}
 
@@ -2969,7 +3136,7 @@ void Overlay::render_frame()
 		{
 			const float countdown_x = static_cast<float>(reset.right + BUTTON_GAP);
 			const RectF countdown_layout(countdown_x, BUTTON_ROW_TOP + center_nudge(TEXT_SIZE), static_cast<float>(dot.left - BUTTON_GAP) - countdown_x, BUTTON);
-			draw_label(std::to_wstring(summary.reset_countdown).c_str(), Color(255, 236, 158, 74), countdown_layout, StringAlignmentNear);
+			draw_label(std::to_wstring(animated_count(visual.reset_countdown, summary.reset_countdown, now)).c_str(), Color(255, 236, 158, 74), countdown_layout, StringAlignmentNear);
 		}
 
 		draw_lock_icon(g, px, py, pinned);

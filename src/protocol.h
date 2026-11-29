@@ -149,6 +149,13 @@ struct DamageEvent
 {
 	bool has_target_hp = false;
 	bool has_hit_result = false;
+	bool has_damage = false;
+	bool has_passed_damage = false;
+	std::uint64_t passed_damage = 0;
+	std::uint64_t cast_id = 0;
+	std::uint64_t skill_id = 0;
+	std::uint64_t defense_cast_id = 0;
+	std::uint64_t defense_skill_id = 0;
 	std::uint64_t damage = 0;	  // field 5 / 2 (total damage, always present on a hit)
 	std::uint64_t target_hp = 0;  // field 9 / 2 (0 when absent)
 	std::uint64_t caster_id = 0;  // field 3
@@ -178,6 +185,10 @@ struct HealEvent
 struct CastEvent
 {
 	std::uint64_t caster_id = 0;
+	std::uint64_t cast_id = 0;
+	std::uint64_t skill_id = 0;
+	bool defense = false;
+	bool player_action = false; // nonzero action sequence in field 3, with cast/skill IDs
 	std::uint64_t total_ms = 0; // raw field 5; zero means no duration was provided
 	bool q_attack = false;		// field 18 == 1, shared by both Q attack types
 };
@@ -233,8 +244,11 @@ std::optional<DotEvent> decodeDot(std::span<const std::uint8_t> body);
 std::optional<HealEvent> decodeHeal(std::span<const std::uint8_t> body);
 std::optional<HealEvent> decodeHot(std::span<const std::uint8_t> body);
 
-// Decodes a 0x4474 cast; rejects records without a caster, skill and cast time.
+// Decodes a 0x4474 cast; requires a nonzero caster. Optional visual metadata
+// never invalidates an otherwise accepted cast.
 std::optional<CastEvent> decodeCast(std::span<const std::uint8_t> body);
+// Both stationary and roll variants, confirmed by the annotated block capture.
+bool isDefenseSkill(std::uint64_t skill_id);
 
 // Decodes the optional maximum HP in field 2.7.1 of an entity attributes update.
 std::optional<EntityMaxHp> decodeEntityMaxHp(std::span<const std::uint8_t> body);

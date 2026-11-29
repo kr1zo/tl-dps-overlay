@@ -14,7 +14,29 @@ constexpr std::size_t MAX_ENTITY_HEALTH_ENTRIES = 4096;
 constexpr std::size_t MAX_PLAYER_ENTITIES = 4096;
 constexpr std::size_t MAX_NPC_ENTITIES = 4096;
 constexpr std::size_t MAX_HEALING_CASTERS = 4096;
-constexpr std::size_t MAX_TIMING_EVENTS = 1024 * 1024;
+constexpr std::size_t MAX_DEFENSE_CASTERS = 4096;
+constexpr std::size_t MAX_Q_CASTS = 16;
+constexpr std::size_t MAX_TIMING_HITS = 1024 * 1024;
+
+double caster_seconds(const CasterStat &stat, double seconds)
+{
+	const double tail = stat.clock_running ? std::clamp(seconds - stat.clock_last_hit, 0.0, STALE_SECONDS) : 0.0;
+
+	return stat.active_seconds + tail;
+}
+
+void advance_caster_clock(CasterStat &stat, double seconds)
+{
+	stat.active_seconds = caster_seconds(stat, seconds);
+	stat.clock_last_hit = seconds;
+	stat.clock_running = true;
+}
+
+void stop_caster_clock(CasterStat &stat, double seconds)
+{
+	stat.active_seconds = caster_seconds(stat, seconds);
+	stat.clock_running = false;
+}
 
 } // namespace
 
@@ -23,9 +45,11 @@ void Decoder::reset_combat(double seconds)
 	started = true;
 	last_damage_seconds = seconds;
 	targets.clear(); // per-combat: a past target's damage/HP/casters are never needed again
-	timing_events = 0;
+	timing_hits = 0;
 	current_target_id = 0;
 	caster_healing.clear();
+	dead_casters.clear();
+	caster_defenses.clear();
 	pinned_target = 0;
 }
 
@@ -51,7 +75,7 @@ void Decoder::remember_name(std::uint64_t char_id, std::string name)
 	char_to_name[char_id] = std::move(name);
 }
 
-void Decoder::remember_entity(std::uint64_t entity_id, std::uint64_t char_id)
+void Decoder::remember_entity(std::uint64_t entity_id, std::uint64_t char_id, double seconds)
 {
 	if (entity_id == 0 || char_id == 0)
 	{
@@ -79,6 +103,23 @@ void Decoder::remember_entity(std::uint64_t entity_id, std::uint64_t char_id)
 	entity_to_name.erase(entity_id);
 	npc_entities.erase(entity_id);
 	discard_player_target(entity_id);
+
+	// Resolve a death together with its previously anonymous damage row.
+	if (auto death = dead_casters.extract(CasterKey{entity_id, 0}); !death.empty())
+	{
+		dead_casters.try_emplace(CasterKey{entity_id, char_id}, death.mapped());
+	}
+
+	if (auto defense = caster_defenses.extract(CasterKey{entity_id, 0}); !defense.empty())
+	{
+		defense.key().char_id = char_id;
+		const auto existing = caster_defenses.find(defense.key());
+
+		if (existing == caster_defenses.end() || existing->second.started <= defense.mapped().started)
+		{
+			caster_defenses.insert_or_assign(defense.key(), defense.mapped());
+		}
+	}
 
 	// Resolve healing collected before the profile without touching previous owners.
 	auto healing = caster_healing.extract(CasterKey{entity_id, 0});
@@ -124,6 +165,7 @@ void Decoder::remember_entity(std::uint64_t entity_id, std::uint64_t char_id)
 		{
 			if (key.entity_id == entity_id && key.char_id && key.char_id != char_id)
 			{
+				record_clock_stop(id, key, seconds);
 				stat.stopped = true;
 			}
 		}
@@ -132,7 +174,7 @@ void Decoder::remember_entity(std::uint64_t entity_id, std::uint64_t char_id)
 
 		if (!unknown.empty())
 		{
-			for (auto &hit : target.hit_times)
+			for (auto &hit : target.timing)
 			{
 				if (hit.caster == CasterKey{entity_id, 0})
 				{
@@ -157,6 +199,12 @@ void Decoder::remember_entity(std::uint64_t entity_id, std::uint64_t char_id)
 
 				existing.damage = damage;
 				existing.periodic_damage = periodic_damage;
+				rebuild_caster_clock(id, inserted.position->first);
+
+				if (existing.stopped || dead_casters.contains(inserted.position->first))
+				{
+					record_clock_stop(id, inserted.position->first, seconds);
+				}
 			}
 		}
 	}
@@ -186,7 +234,9 @@ void Decoder::discard_player_target(std::uint64_t entity_id)
 		return;
 	}
 
-	timing_events -= target->second.hit_times.size();
+	timing_hits -= static_cast<std::size_t>(std::count_if(target->second.timing.begin(), target->second.timing.end(), [](const auto &event) {
+		return event.kind != TimingKind::STOP;
+	}));
 	targets.erase(target);
 	refresh_combat();
 }
@@ -211,12 +261,12 @@ void Decoder::refresh_combat()
 	}
 }
 
-void Decoder::remember_login_entity()
+void Decoder::remember_login_entity(double seconds)
 {
 	// An existing roster or visibility binding takes precedence over login effects.
 	if (login_char_id && login_entity_id && !char_to_entity.contains(login_char_id) && !entity_to_char.contains(login_entity_id))
 	{
-		remember_entity(login_entity_id, login_char_id);
+		remember_entity(login_entity_id, login_char_id, seconds);
 	}
 }
 
@@ -231,7 +281,7 @@ void Decoder::onMessage(std::uint16_t opcode, std::span<const std::uint8_t> body
 			if (!login_char_id)
 			{
 				login_char_id = character->char_id;
-				remember_login_entity();
+				remember_login_entity(seconds);
 			}
 		}
 
@@ -245,7 +295,7 @@ void Decoder::onMessage(std::uint16_t opcode, std::span<const std::uint8_t> body
 			if (const auto entity = decodeLoginEntity(body))
 			{
 				login_entity_id = *entity;
-				remember_login_entity();
+				remember_login_entity(seconds);
 			}
 		}
 
@@ -265,7 +315,7 @@ void Decoder::onMessage(std::uint16_t opcode, std::span<const std::uint8_t> body
 		{
 			// 0x7870 is a generic character profile, sent for other characters
 			// too, so it only feeds the name directory (no self assumption).
-			remember_profile(body);
+			remember_profile(body, seconds);
 		} else
 		{
 			const auto block_number = opcode == ROSTER_UPDATE_TAG ? 2u : 1u;
@@ -288,7 +338,7 @@ void Decoder::onMessage(std::uint16_t opcode, std::span<const std::uint8_t> body
 				{
 					if (member.number == 1 && member.wire == 2)
 					{
-						remember_profile(member.bytes);
+						remember_profile(member.bytes, seconds);
 					}
 				}
 			}
@@ -301,7 +351,7 @@ void Decoder::onMessage(std::uint16_t opcode, std::span<const std::uint8_t> body
 	// names, so it fills the target-name directory.
 	if (opcode == ENTITY_NAME_TAG)
 	{
-		remember_entity_name(body);
+		remember_entity_name(body, seconds);
 		return;
 	}
 
@@ -309,7 +359,7 @@ void Decoder::onMessage(std::uint16_t opcode, std::span<const std::uint8_t> body
 	{
 		if (const auto entity = decodeNpcSpawn(body))
 		{
-			remember_npc(*entity);
+			remember_npc(*entity, seconds);
 		}
 
 		return;
@@ -317,7 +367,7 @@ void Decoder::onMessage(std::uint16_t opcode, std::span<const std::uint8_t> body
 
 	if (opcode == VISIBLE_TAG)
 	{
-		remember_visible(body);
+		remember_visible(body, seconds);
 		return;
 	}
 
@@ -332,7 +382,7 @@ void Decoder::onMessage(std::uint16_t opcode, std::span<const std::uint8_t> body
 
 		if (const auto current = decodeEntityHp(body); current && current->hp == 0)
 		{
-			finish_target(current->entity_id);
+			finish_target(current->entity_id, seconds);
 		}
 
 		return;
@@ -346,12 +396,13 @@ void Decoder::onMessage(std::uint16_t opcode, std::span<const std::uint8_t> body
 	{
 		if (const auto entity = decodeDespawn(body); entity && *entity)
 		{
-			stop_caster(*entity);
+			stop_caster(*entity, seconds);
 
 			if (const auto target = targets.find(*entity); target != targets.end())
 			{
 				target->second.q_attack = false;
 				target->second.cast_end = 0.0;
+				target->second.q_casts.clear();
 			}
 		}
 
@@ -361,13 +412,23 @@ void Decoder::onMessage(std::uint16_t opcode, std::span<const std::uint8_t> body
 	// The death record can arrive without a final direct hit for the target.
 	if (opcode == DEATH_TAG)
 	{
-		if (const auto death = decodeDeath(body); death && death->died)
+		if (const auto death = decodeDeath(body); death)
 		{
-			stop_caster(death->entity_id);
+			if (!death->died)
+			{
+				if (const auto caster = dead_casters.find(caster_key(death->entity_id)); caster != dead_casters.end())
+				{
+					caster->second = true;
+				}
+
+				return;
+			}
+
+			stop_caster(death->entity_id, seconds);
 
 			if (const auto target = targets.find(death->entity_id); target != targets.end())
 			{
-				finish_target(death->entity_id);
+				finish_target(death->entity_id, seconds);
 			} else
 			{
 				record_death(death->entity_id);
@@ -383,7 +444,7 @@ void Decoder::onMessage(std::uint16_t opcode, std::span<const std::uint8_t> body
 	{
 		if (isZoneTransition(body))
 		{
-			stop_all_casters();
+			stop_all_casters(seconds);
 		}
 
 		return;
@@ -395,6 +456,20 @@ void Decoder::onMessage(std::uint16_t opcode, std::span<const std::uint8_t> body
 	{
 		if (const auto cast = decodeCast(body))
 		{
+			if (cast->player_action)
+			{
+				remember_player(cast->caster_id);
+			}
+
+			observe_defense_cast(*cast, seconds);
+
+			// A new action is evidence of revival; only a subsequent direct hit
+			// can resume a stopped damage row. Old projectiles cannot do that.
+			if (const auto caster = dead_casters.find(caster_key(cast->caster_id)); caster != dead_casters.end())
+			{
+				caster->second = true;
+			}
+
 			if (const auto target = targets.find(cast->caster_id); target != targets.end() && (!target->second.has_hp || target->second.hp > 0))
 			{
 				auto &stat = target->second;
@@ -411,10 +486,30 @@ void Decoder::onMessage(std::uint16_t opcode, std::span<const std::uint8_t> body
 
 					stat.cast_end = end;
 					stat.q_attack = true;
-				} else if (stat.cast_end == 0.0)
+
+					if (cast->cast_id)
+					{
+						// Bound visual history even if a server sends overlapping/untimed casts.
+						if (stat.q_casts.size() >= MAX_Q_CASTS && !stat.q_casts.contains(cast->cast_id))
+						{
+							const auto oldest = std::min_element(stat.q_casts.begin(), stat.q_casts.end(), [](const auto &a, const auto &b) {
+								return a.second.started < b.second.started;
+							});
+							stat.q_casts.erase(oldest);
+						}
+
+						stat.q_casts[cast->cast_id] = {cast->skill_id, seconds};
+					}
+				} else
 				{
-					// With no announced duration, the next cast is the available end signal.
-					stat.q_attack = false;
+					// Reuse of a cast number by an ordinary attack cannot retain Q status.
+					stat.q_casts.erase(cast->cast_id);
+
+					if (stat.cast_end == 0.0)
+					{
+						// With no announced duration, the next cast is the available end signal.
+						stat.q_attack = false;
+					}
 				}
 			}
 		}
@@ -494,6 +589,8 @@ void Decoder::onMessage(std::uint16_t opcode, std::span<const std::uint8_t> body
 		return;
 	}
 
+	observe_defense_result(*event, seconds);
+
 	// A killing blow (field 7) against a tracked player marks that player's death
 	// on the followed target's HP bar. Falling reports the player as both source
 	// and target, so this must precede the self-damage filter.
@@ -507,7 +604,7 @@ void Decoder::onMessage(std::uint16_t opcode, std::span<const std::uint8_t> body
 
 		if (listed || entity_to_char.contains(event->target_id) || player_entities.contains(event->target_id) || event->target_id == login_entity_id)
 		{
-			stop_caster(event->target_id);
+			stop_caster(event->target_id, seconds);
 			record_death(event->target_id);
 			return;
 		}
@@ -547,12 +644,37 @@ void Decoder::onMessage(std::uint16_t opcode, std::span<const std::uint8_t> body
 
 	if (dead)
 	{
-		finish_target(event->target_id);
+		finish_target(event->target_id, seconds);
 	}
 }
 
 void Decoder::apply_damage(std::uint64_t caster_id, std::uint64_t target_id, std::uint64_t damage, bool periodic, bool has_target_hp, std::uint64_t target_hp, double seconds)
 {
+	// Compare the first known HP after a pause with the retained result.
+	// DoT may arrive before that direct hit, so preserve the check across it.
+	if (const auto previous = targets.find(target_id); previous != targets.end())
+	{
+		auto &target = previous->second;
+		if (seconds - target.last_hit_seconds >= STALE_SECONDS)
+		{
+			target.awaiting_hp = true;
+			target.combat_was_idle = target.combat_was_idle || seconds - last_damage_seconds >= STALE_SECONDS;
+		}
+
+		if (target.awaiting_hp && has_target_hp)
+		{
+			// Healing any target cannot erase a concurrent fight elsewhere.
+			if (target.combat_was_idle && target.has_hp && target_hp > target.hp)
+			{
+				reset_combat(seconds);
+			} else
+			{
+				target.awaiting_hp = false;
+				target.combat_was_idle = false;
+			}
+		}
+	}
+
 	// any accepted hit extends the same combat window, including hits on adds
 	const double gap = seconds - last_damage_seconds;
 
@@ -566,7 +688,7 @@ void Decoder::apply_damage(std::uint64_t caster_id, std::uint64_t target_id, std
 		throw std::runtime_error("Слишком много целей в одном бою.");
 	}
 
-	if (timing_events >= MAX_TIMING_EVENTS)
+	if (timing_hits >= MAX_TIMING_HITS)
 	{
 		throw std::runtime_error("Превышен лимит истории попаданий.");
 	}
@@ -587,8 +709,13 @@ void Decoder::apply_damage(std::uint64_t caster_id, std::uint64_t target_id, std
 	}
 
 	auto &stat = target.casters[key];
-	target.hit_times.push_back({seconds, key});
-	++timing_events;
+	const auto death = dead_casters.find(key);
+	const bool resumed = !periodic && death != dead_casters.end() && death->second;
+	const bool inactive = death != dead_casters.end() && !resumed;
+	const bool target_alive = !target.has_hp || target.hp > 0 || (has_target_hp && target_hp > 1);
+	const bool clock_active = !inactive && target_alive;
+	target.timing.push_back({seconds, key, clock_active ? TimingKind::HIT : TimingKind::INACTIVE_HIT});
+	++timing_hits;
 
 	// The first hit anchors this target's clock even if another target was active.
 	if (!first_hit)
@@ -618,7 +745,7 @@ void Decoder::apply_damage(std::uint64_t caster_id, std::uint64_t target_id, std
 		}
 	}
 
-	// a fresh hit resumes a caster stopped by death or a zone transition
+	// A death needs revival evidence before a direct hit can resume the row.
 	stat.damage += damage;
 
 	if (periodic)
@@ -626,9 +753,18 @@ void Decoder::apply_damage(std::uint64_t caster_id, std::uint64_t target_id, std
 		stat.periodic_damage += damage;
 	}
 
+	if (resumed)
+	{
+		dead_casters.erase(death);
+	}
+
+	if (clock_active)
+	{
+		advance_caster_clock(stat, seconds);
+	}
+
 	stat.last_hit = seconds;
-	stat.active_seconds = target.active_seconds;
-	stat.stopped = false;
+	stat.stopped = inactive;
 
 	// hold the current target across interleaved hits to avoid flicker
 	if (current_target_id != target_id)
@@ -676,7 +812,7 @@ void Decoder::apply_heal(std::uint64_t caster_id, std::uint64_t target_id, std::
 	}
 }
 
-void Decoder::remember_profile(std::span<const std::uint8_t> body)
+void Decoder::remember_profile(std::span<const std::uint8_t> body, double seconds)
 {
 	std::vector<ProtoField> fields;
 
@@ -700,7 +836,7 @@ void Decoder::remember_profile(std::span<const std::uint8_t> body)
 
 	if (entity && entity->wire == 0 && entity->varint)
 	{
-		remember_entity(entity->varint, character->varint);
+		remember_entity(entity->varint, character->varint, seconds);
 	}
 
 	// name-only profiles must preserve the previously resolved role
@@ -724,7 +860,7 @@ void Decoder::remember_profile(std::span<const std::uint8_t> body)
 	}
 }
 
-void Decoder::remember_entity_name(std::span<const std::uint8_t> body)
+void Decoder::remember_entity_name(std::span<const std::uint8_t> body, double seconds)
 {
 	const auto entity = decodeEntityName(body);
 
@@ -738,11 +874,11 @@ void Decoder::remember_entity_name(std::span<const std::uint8_t> body)
 		throw std::runtime_error("Превышен лимит справочника имён.");
 	}
 
-	remember_npc(entity->entity_id);
+	remember_npc(entity->entity_id, seconds);
 	entity_to_name[entity->entity_id] = entity->name;
 }
 
-void Decoder::remember_npc(std::uint64_t entity_id)
+void Decoder::remember_npc(std::uint64_t entity_id, double seconds)
 {
 	if (npc_entities.contains(entity_id))
 	{
@@ -756,6 +892,8 @@ void Decoder::remember_npc(std::uint64_t entity_id)
 
 	npc_entities.insert(entity_id);
 	player_entities.erase(entity_id);
+	dead_casters.erase(CasterKey{entity_id, 0});
+	caster_defenses.erase(CasterKey{entity_id, 0});
 
 	if (const auto owner = entity_to_char.find(entity_id); owner != entity_to_char.end())
 	{
@@ -776,6 +914,11 @@ void Decoder::remember_npc(std::uint64_t entity_id)
 		{
 			if (key.entity_id == entity_id)
 			{
+				if (key.char_id)
+				{
+					record_clock_stop(target->first, key, seconds);
+				}
+
 				stat.stopped = true;
 			}
 		}
@@ -786,22 +929,34 @@ void Decoder::remember_npc(std::uint64_t entity_id)
 		{
 			value.damage -= caster->second.damage;
 			value.casters.erase(caster);
-			timing_events -= std::erase_if(value.hit_times, [&](const auto &hit) {
-				return hit.caster == CasterKey{entity_id, 0};
+			timing_hits -= static_cast<std::size_t>(std::count_if(value.timing.begin(), value.timing.end(), [&](const auto &event) {
+				return event.caster == CasterKey{entity_id, 0} && event.kind != TimingKind::STOP;
+			}));
+			std::erase_if(value.timing, [&](const auto &event) {
+				return event.caster == CasterKey{entity_id, 0};
 			});
 			// Repeated reclassification must not retain each target's peak allocation.
-			std::vector<HitTime>(value.hit_times).swap(value.hit_times);
+			std::vector<TimingEvent>(value.timing).swap(value.timing);
 
 			if (!value.casters.empty())
 			{
 				value.active_seconds = 0.0;
-				value.last_hit_seconds = value.hit_times.front().seconds;
+				bool first_hit = true;
 
-				for (const auto &hit : value.hit_times)
+				for (const auto &hit : value.timing)
 				{
-					value.active_seconds += std::min(hit.seconds - value.last_hit_seconds, STALE_SECONDS);
+					if (hit.kind == TimingKind::STOP)
+					{
+						continue;
+					}
+
+					if (!first_hit)
+					{
+						value.active_seconds += std::min(hit.seconds - value.last_hit_seconds, STALE_SECONDS);
+					}
+
 					value.last_hit_seconds = hit.seconds;
-					value.casters.at(hit.caster).active_seconds = value.active_seconds;
+					first_hit = false;
 				}
 			}
 		}
@@ -818,7 +973,7 @@ void Decoder::remember_npc(std::uint64_t entity_id)
 	refresh_combat();
 }
 
-void Decoder::remember_visible(std::span<const std::uint8_t> body)
+void Decoder::remember_visible(std::span<const std::uint8_t> body, double seconds)
 {
 	auto visible = decodeVisible(body);
 
@@ -828,10 +983,10 @@ void Decoder::remember_visible(std::span<const std::uint8_t> body)
 	}
 
 	remember_name(visible->char_id, std::move(visible->name));
-	remember_entity(visible->entity_id, visible->char_id);
+	remember_entity(visible->entity_id, visible->char_id, seconds);
 }
 
-void Decoder::finish_target(std::uint64_t entity_id)
+void Decoder::finish_target(std::uint64_t entity_id, double seconds)
 {
 	const auto dead = targets.find(entity_id);
 
@@ -840,40 +995,27 @@ void Decoder::finish_target(std::uint64_t entity_id)
 		return;
 	}
 
+	for (const auto &[key, caster] : dead->second.casters)
+	{
+		record_clock_stop(entity_id, key, seconds);
+	}
+
 	dead->second.has_hp = true;
 	dead->second.hp = 0;
 	dead->second.cast_end = 0.0;
 	dead->second.q_attack = false;
+	dead->second.q_casts.clear();
 
+	// A previous hit cannot prove another target is still being attacked.
+	// Keep this result until apply_damage observes the next live target's hit.
 	if (pinned_target == entity_id)
 	{
+		current_target_id = entity_id;
 		pinned_target = 0;
-	}
-
-	if (current_target_id != entity_id)
-	{
-		return;
-	}
-
-	// Preserve dead targets for browsing, but follow the freshest living one
-	// immediately, even if its last hit fell inside the one-second hold.
-	auto latest = targets.end();
-
-	for (auto target = targets.begin(); target != targets.end(); ++target)
-	{
-		if ((!target->second.has_hp || target->second.hp > 0) && (latest == targets.end() || target->second.last_hit_seconds > latest->second.last_hit_seconds))
-		{
-			latest = target;
-		}
-	}
-
-	if (latest != targets.end())
-	{
-		current_target_id = latest->first;
 	}
 }
 
-void Decoder::stop_caster(std::uint64_t entity_id)
+void Decoder::stop_caster(std::uint64_t entity_id, double seconds)
 {
 	// A caster's death is target-independent: mark them stopped in every target
 	// they contributed to, so the row greys out whichever target is followed.
@@ -883,21 +1025,26 @@ void Decoder::stop_caster(std::uint64_t entity_id)
 		{
 			if (key.entity_id == entity_id)
 			{
+				record_clock_stop(target, key, seconds);
 				caster.stopped = true;
 			}
 		}
 	}
 }
 
-void Decoder::stop_all_casters()
+void Decoder::stop_all_casters(double seconds)
 {
+	caster_defenses.clear();
+
 	for (auto &[target, stat] : targets)
 	{
 		stat.q_attack = false;
 		stat.cast_end = 0.0;
+		stat.q_casts.clear();
 
-		for (auto &[entity, caster] : stat.casters)
+		for (auto &[key, caster] : stat.casters)
 		{
+			record_clock_stop(target, key, seconds);
 			caster.stopped = true;
 		}
 	}
@@ -917,7 +1064,14 @@ void Decoder::record_death(std::uint64_t entity_id)
 
 	for (auto &[target_id, target] : targets)
 	{
-		if (!target.has_hp || !is_listed_caster(caster, target.casters))
+		if (!is_listed_caster(caster, target.casters))
+		{
+			continue;
+		}
+
+		dead_casters[caster] = false;
+
+		if (!target.has_hp)
 		{
 			continue;
 		}
@@ -933,15 +1087,168 @@ void Decoder::record_death(std::uint64_t entity_id)
 	}
 }
 
+void Decoder::record_clock_stop(std::uint64_t target_id, const CasterKey &key, double seconds)
+{
+	auto &target = targets.at(target_id);
+	auto &caster = target.casters.at(key);
+
+	if (!caster.clock_running)
+	{
+		return;
+	}
+
+	// Keep late-merge stop boundaries. At most one STOP follows each clock-starting hit,
+	// so stops remain bounded without consuming the accepted-hit budget.
+	target.timing.push_back({seconds, key, TimingKind::STOP});
+	stop_caster_clock(caster, seconds);
+}
+
+void Decoder::rebuild_caster_clock(std::uint64_t target_id, const CasterKey &key)
+{
+	auto &target = targets.at(target_id);
+	auto &caster = target.casters.at(key);
+	CasterStat clock;
+
+	for (const auto &event : target.timing)
+	{
+		if (event.caster != key)
+		{
+			continue;
+		}
+
+		if (event.kind == TimingKind::HIT)
+		{
+			advance_caster_clock(clock, event.seconds);
+		} else if (event.kind == TimingKind::STOP)
+		{
+			stop_caster_clock(clock, event.seconds);
+		}
+	}
+
+	caster.active_seconds = clock.active_seconds;
+	caster.clock_last_hit = clock.clock_last_hit;
+	caster.clock_running = clock.clock_running;
+}
+
+bool Decoder::is_combat_caster(const CasterKey &caster) const
+{
+	return !npc_entities.contains(caster.entity_id) && std::any_of(targets.begin(), targets.end(), [&](const auto &target) {
+		return is_listed_caster(caster, target.second.casters);
+	});
+}
+
+void Decoder::observe_defense_cast(const CastEvent &cast, double seconds)
+{
+	const auto key = caster_key(cast.caster_id);
+	const auto previous = caster_defenses.find(key);
+
+	if (!cast.defense || !cast.cast_id || !cast.total_ms || !is_combat_caster(key))
+	{
+		return;
+	}
+
+	if (previous != caster_defenses.end() && previous->second.cast_id == cast.cast_id)
+	{
+		return;
+	}
+
+	if (previous == caster_defenses.end() && caster_defenses.size() >= MAX_DEFENSE_CASTERS)
+	{
+		return;
+	}
+
+	// This is the announced ability window, not a claim about key-hold duration.
+	const double duration = static_cast<double>(cast.total_ms) / 2000.0;
+	caster_defenses[key] = {DefensePhase::ACTIVE, cast.cast_id, cast.skill_id, 0, 0, seconds, seconds + duration};
+}
+
+void Decoder::observe_defense_result(const DamageEvent &event, double seconds)
+{
+	const auto key = caster_key(event.target_id);
+
+	if (event.caster_id == event.target_id || !is_combat_caster(key))
+	{
+		return;
+	}
+
+	// Resolve by the attack's identity, never by "Q is currently visible".
+	const auto target = targets.find(event.caster_id);
+
+	if (target == targets.end())
+	{
+		return;
+	}
+
+	const auto q_cast = target->second.q_casts.find(event.cast_id);
+
+	if (q_cast == target->second.q_casts.end() || (event.skill_id && q_cast->second.skill_id && event.skill_id != q_cast->second.skill_id))
+	{
+		return;
+	}
+
+	const auto previous = caster_defenses.find(key);
+	const bool linked = event.defense_cast_id && isDefenseSkill(event.defense_skill_id);
+
+	// A delayed result from an older guard must not replace a new button press.
+	if (linked && previous != caster_defenses.end() && previous->second.cast_id && previous->second.cast_id != event.defense_cast_id && seconds < previous->second.until)
+	{
+		return;
+	}
+
+	if (linked && previous != caster_defenses.end() && previous->second.cast_id == event.defense_cast_id && previous->second.skill_id && previous->second.skill_id != event.defense_skill_id)
+	{
+		return;
+	}
+
+	const bool hurt = event.has_passed_damage ? event.passed_damage > 0 : event.damage > 0;
+	const bool zero = event.has_damage && event.damage == 0 && !hurt;
+	DefensePhase phase;
+
+	if (zero && event.has_hit_result && (event.hit_result == 14 || event.hit_result == 13))
+	{
+		phase = event.hit_result == 14 ? DefensePhase::PERFECT : DefensePhase::DEFENCE;
+	} else
+	{
+		if (!hurt)
+		{
+			// Outcome 12 is deliberately not interpreted as success or failure.
+			return;
+		}
+
+		phase = DefensePhase::BROKEN;
+	}
+
+	const std::uint64_t guard_id = linked ? event.defense_cast_id : 0;
+
+	if (previous != caster_defenses.end())
+	{
+		const auto &old = previous->second;
+		const bool same_hit = old.attacker_id == event.caster_id && old.attack_cast_id == event.cast_id;
+
+		// Multiple hit components must not restart or downgrade the same flash.
+		if (same_hit && old.phase != DefensePhase::ACTIVE && old.phase >= phase)
+		{
+			return;
+		}
+	} else if (caster_defenses.size() >= MAX_DEFENSE_CASTERS)
+	{
+		return;
+	}
+
+	caster_defenses[key] = {phase, guard_id, linked ? event.defense_skill_id : 0, event.caster_id, event.cast_id, seconds, seconds + DEFENSE_RESULT_SECONDS};
+}
+
 void Decoder::clear()
 {
 	// keep the name directory so a reset does not require a fresh roster
 	started = false;
 	last_damage_seconds = 0.0;
 	targets.clear();
-	timing_events = 0;
+	timing_hits = 0;
 	current_target_id = 0;
 	caster_healing.clear();
+	dead_casters.clear();
+	caster_defenses.clear();
 	pinned_target = 0;
 }
 
@@ -1090,17 +1397,22 @@ CombatSummary Decoder::summary(double seconds, bool receiving) const
 				result.caster_names.emplace(key, name->second);
 			}
 
+			if (const auto defense = caster_defenses.find(key); receiving && defense != caster_defenses.end() && seconds < defense->second.until)
+			{
+				result.caster_defenses.emplace(key, DefenseIndicator{defense->second.phase, std::max(0.0, seconds - defense->second.started), defense->second.until - seconds});
+			}
+
 			const auto weapons = char_to_weapons.find(key.char_id);
 			result.caster_weapons.emplace(key, weapons == char_to_weapons.end() ? WeaponPair{} : weapons->second);
 
-			// DPS = damage over active time on this target up to this caster's last hit
-			// (idle gaps excluded), so it freezes when they stop hitting.
-			// A one-second minimum gives an isolated opening hit a defined DPS
-			// and avoids spikes when several hits share a capture timestamp.
+			// Each player's clock includes their own first five idle seconds, then freezes.
+			// The target header/retention clocks are independent of this denominator.
+			view.active_seconds = caster_seconds(view, seconds);
 			view.dps = static_cast<double>(view.damage) / std::max(1.0, view.active_seconds);
 
 			// A death/zone-leave stop greys the row right away; the time-based
 			// window remains the fallback for a caster that simply stops hitting.
+			view.stopped = view.stopped || dead_casters.contains(key);
 			view.stale = !receiving || view.stopped || view.damage == 0 || seconds - view.last_hit >= STALE_SECONDS;
 
 			// Healing-share denominator: the sum of every listed caster's healing.

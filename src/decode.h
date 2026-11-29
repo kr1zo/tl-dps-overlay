@@ -38,8 +38,10 @@ struct CasterStat
 	std::uint64_t periodic_damage = 0; // subset of damage, retained regardless of the D button
 	std::uint64_t healing = 0;		   // healing dealt to other players across the combat
 	double last_hit = 0.0;			   // stream seconds of this caster's latest hit
-	double active_seconds = 0.0;	   // active time on this target up to last_hit
-	double dps = 0.0;				   // damage / active_seconds; frozen once stale
+	double active_seconds = 0.0;	   // own accumulated time; summaries include up to 5 s after the last hit
+	double clock_last_hit = 0.0;
+	bool clock_running = false;
+	double dps = 0.0; // damage / active_seconds; frozen once stale
 	bool stale = false;
 	// death and zone transitions stop the row before the idle timeout
 	bool stopped = false;
@@ -57,6 +59,25 @@ struct WeaponPair
 {
 	std::uint8_t first = 0;	 // field 6 / 2
 	std::uint8_t second = 0; // field 7 / 2
+};
+
+inline constexpr double DEFENSE_RESULT_SECONDS = 2.0;
+
+// Ordered by severity so another component of one Q cannot downgrade its result.
+enum class DefensePhase
+{
+	ACTIVE,
+	PERFECT,
+	DEFENCE,
+	BROKEN,
+};
+
+// Relative stream times; the window ages these without changing combat state.
+struct DefenseIndicator
+{
+	DefensePhase phase = DefensePhase::ACTIVE;
+	double age = 0.0;
+	double remaining = 0.0;
 };
 
 // Aggregated view of the current (or most recent retained) combat.
@@ -83,6 +104,7 @@ struct CombatSummary
 	// Resolved weapon pair per row (both zero when unknown). The
 	// overlay picks a role icon from the set of the two ids.
 	std::map<CasterKey, WeaponPair> caster_weapons;
+	std::map<CasterKey, DefenseIndicator> caster_defenses;
 	// Player deaths on the followed target, with that target's HP at each death.
 	std::vector<DeathMark> death_marks;
 	// mid-session captures can miss the local player ID, so hits select the target
@@ -129,22 +151,27 @@ private:
 	void reset_combat(double seconds);
 	CasterKey caster_key(std::uint64_t entity_id) const;
 	void remember_name(std::uint64_t char_id, std::string name);
-	void remember_entity(std::uint64_t entity_id, std::uint64_t char_id);
+	void remember_entity(std::uint64_t entity_id, std::uint64_t char_id, double seconds);
 	void remember_player(std::uint64_t entity_id);
-	void remember_npc(std::uint64_t entity_id);
+	void remember_npc(std::uint64_t entity_id, double seconds);
 	void discard_player_target(std::uint64_t entity_id);
 	void refresh_combat();
-	void remember_login_entity();
-	void remember_profile(std::span<const std::uint8_t> body);
-	void remember_entity_name(std::span<const std::uint8_t> body);
-	void remember_visible(std::span<const std::uint8_t> body);
-	void stop_caster(std::uint64_t entity_id);
-	void stop_all_casters();
-	void finish_target(std::uint64_t entity_id);
+	void remember_login_entity(double seconds);
+	void remember_profile(std::span<const std::uint8_t> body, double seconds);
+	void remember_entity_name(std::span<const std::uint8_t> body, double seconds);
+	void remember_visible(std::span<const std::uint8_t> body, double seconds);
+	void stop_caster(std::uint64_t entity_id, double seconds);
+	void stop_all_casters(double seconds);
+	void finish_target(std::uint64_t entity_id, double seconds);
 	// Matches the summary's roster: this target's attackers plus combat-wide healers.
 	bool is_listed_caster(const CasterKey &caster, const std::map<CasterKey, CasterStat> &damage_casters) const;
 	// Records a death on every target whose list includes this player.
 	void record_death(std::uint64_t entity_id);
+	void record_clock_stop(std::uint64_t target_id, const CasterKey &key, double seconds);
+	void rebuild_caster_clock(std::uint64_t target_id, const CasterKey &key);
+	bool is_combat_caster(const CasterKey &caster) const;
+	void observe_defense_cast(const CastEvent &cast, double seconds);
+	void observe_defense_result(const DamageEvent &event, double seconds);
 	// Shared accumulation for direct and periodic hits: extends the
 	// combat window and adds `damage` to the (caster, target) pair.
 	void apply_damage(std::uint64_t caster_id, std::uint64_t target_id, std::uint64_t damage, bool periodic, bool has_target_hp, std::uint64_t target_hp, double seconds);
@@ -172,29 +199,59 @@ private:
 	std::map<std::uint64_t, std::uint64_t> entity_max_hp;
 	// Use the same identity as damage so a reused entity ID cannot transfer healing.
 	std::map<CasterKey, std::uint64_t> caster_healing;
+	// Value: revival/new action observed; the next direct hit can resume the row.
+	// In-flight hits and lingering effects alone cannot revive a dead player.
+	std::map<CasterKey, bool> dead_casters;
+	struct DefenseState
+	{
+		DefensePhase phase = DefensePhase::ACTIVE;
+		std::uint64_t cast_id = 0;
+		std::uint64_t skill_id = 0;
+		std::uint64_t attacker_id = 0;
+		std::uint64_t attack_cast_id = 0;
+		double started = 0.0;
+		double until = 0.0;
+	};
+	std::map<CasterKey, DefenseState> caster_defenses;
 	// The last hit on any target controls retention for the whole combat.
 	bool started = false;
 	double last_damage_seconds = 0.0;
-	struct HitTime
+	enum class TimingKind
+	{
+		HIT,
+		INACTIVE_HIT,
+		STOP,
+	};
+	struct TimingEvent
 	{
 		double seconds = 0.0;
 		CasterKey caster;
+		TimingKind kind = TimingKind::HIT;
 	};
-	std::size_t timing_events = 0;
+	std::size_t timing_hits = 0;
 	struct TargetStat
 	{
 		std::uint64_t damage = 0;
 		std::uint64_t hp = 0;
 		std::uint64_t highest_hp = 0; // fallback when the server's maximum was missed
 		bool has_hp = false;
+		bool awaiting_hp = false;	  // first HP-bearing hit after this target was idle
+		bool combat_was_idle = false; // retained across DoT until that first known HP
 		double last_hit_seconds = 0.0;
 		double active_seconds = 0.0; // gap beyond STALE_SECONDS is idle on this target
 		std::map<CasterKey, CasterStat> casters;
-		// Removing an unidentified NPC must also remove its effect on every DPS clock.
-		std::vector<HitTime> hit_times;
+		// Keep stop boundaries when late profiles merge two identities.
+		std::vector<TimingEvent> timing;
 		// Deaths of this target's casters, for the HP-bar timeline markers.
 		std::vector<DeathMark> deaths;
 		bool q_attack = false;
+		struct QCast
+		{
+			std::uint64_t skill_id = 0;
+			double started = 0.0;
+		};
+		// Match actual Q results, not ordinary hits inside the visible Q window.
+		std::map<std::uint64_t, QCast> q_casts;
 		// End of the announced ability window; zero means no duration was sent.
 		double cast_end = 0.0;
 	};

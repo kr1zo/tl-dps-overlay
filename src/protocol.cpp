@@ -13,6 +13,20 @@ std::uint64_t halve(std::uint64_t value)
 	return value / 2;
 }
 
+std::uint64_t optional_varint(const std::vector<ProtoField> &fields, std::uint32_t number)
+{
+	const auto *field = findField(fields, number);
+
+	return field && field->wire == 0 ? field->varint : 0;
+}
+
+std::uint64_t optional_nested_id(const std::vector<ProtoField> &fields, std::uint32_t number)
+{
+	const auto *field = findField(fields, number);
+
+	return field && field->wire == 2 ? nestedFirstVarint(field->bytes).value_or(0) : 0;
+}
+
 std::uint64_t effect_owner(const ProtoField &effect)
 {
 	std::vector<ProtoField> fields;
@@ -156,6 +170,24 @@ std::optional<DamageEvent> decodeDirect(std::span<const std::uint8_t> body)
 
 	DamageEvent event;
 	event.damage = damage ? halve(*damage) : 0;
+	event.has_damage = damage_field != nullptr;
+
+	// These optional fields are presentation metadata, not damage validation.
+	event.cast_id = optional_varint(fields, 4);
+	event.skill_id = optional_varint(fields, 15);
+	event.defense_skill_id = optional_nested_id(fields, 25);
+	event.defense_cast_id = optional_nested_id(fields, 26);
+
+	if (const auto *passed = findField(fields, 8); passed && passed->wire == 2)
+	{
+		const auto value = passed->bytes.empty() ? std::optional<std::uint64_t>{0} : nestedFirstVarint(passed->bytes);
+
+		if (value && !(*value & 1))
+		{
+			event.has_passed_damage = true;
+			event.passed_damage = halve(*value);
+		}
+	}
 
 	if (const auto value = fieldScalar(findField(fields, FIELD_HEALTH)))
 	{
@@ -332,8 +364,43 @@ std::optional<CastEvent> decodeCast(std::span<const std::uint8_t> body)
 	event.caster_id = caster->varint;
 	event.total_ms = total ? total->varint : 0;
 	event.q_attack = special && special->varint == 1;
+	event.cast_id = optional_varint(fields, 2);
+	event.skill_id = optional_varint(fields, 4);
+	event.defense = optional_varint(fields, 20) == 1 && isDefenseSkill(event.skill_id);
+
+	// Player announcements include their action sequence even before a roster arrives.
+	// Missing field 3 does not establish an NPC; its type still needs spawn/name evidence.
+	event.player_action = event.cast_id && event.skill_id && optional_varint(fields, 3);
 
 	return event;
+}
+
+bool isDefenseSkill(std::uint64_t skill_id)
+{
+	// Opaque server IDs: each pair is stationary / roll in block.pcap.
+	// Field 20 alone also marks interactions and other held abilities.
+	switch (skill_id)
+	{
+		case 1936498676:
+		case 1942853158:
+		case 1936926228:
+		case 1935318106:
+		case 1933994222:
+		case 1936795212:
+		case 1927877220:
+		case 1928427900:
+		case 1927417326:
+		case 1891495878:
+		case 1926018332:
+		case 1937417388:
+		case 1927567130:
+		case 1936913740:
+		case 1902858962:
+		case 1902727890:
+			return true;
+		default:
+			return false;
+	}
 }
 
 std::optional<EntityHp> decodeEntityHp(std::span<const std::uint8_t> body)
