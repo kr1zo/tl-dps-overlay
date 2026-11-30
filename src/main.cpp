@@ -40,36 +40,12 @@ using Clock = std::chrono::steady_clock;
 constexpr std::uint16_t PREFERRED_GAME_PORT = 11000;
 constexpr auto REPAINT_EVERY = std::chrono::milliseconds(100);
 constexpr auto CAPTURE_TIMEOUT = std::chrono::seconds(10);
+constexpr DWORD PROCESS_EXIT_TIMEOUT_MS = 5000;
+constexpr DWORD STARTUP_TIMEOUT_MS = 15000;
 using dps::BufferedPacket;
 
 // Missing packets, rather than Windows-only rules, determine capture failure.
 constexpr char RAW_NO_TRAFFIC_MESSAGE[] = "Нет данных от игры.\nПроверьте настройки брандмауэра.";
-
-// A second copy in the same directory must still be detected without embedding a
-// greppable product name, so the mutex name is derived from the executable path.
-std::wstring single_instance_mutex_name()
-{
-	std::array<wchar_t, MAX_PATH> path{};
-	const DWORD length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
-
-	if (!length || length >= path.size())
-	{
-		return L"Local\\overlay";
-	}
-
-	// FNV-1a over the path yields a short, stable, location-bound token.
-	std::uint32_t hash = 2166136261u;
-
-	for (DWORD i = 0; i < length; ++i)
-	{
-		hash ^= static_cast<std::uint32_t>(path[i]);
-		hash *= 16777619u;
-	}
-
-	wchar_t name[64];
-	std::swprintf(name, 64, L"Local\\%08lx", static_cast<unsigned long>(hash));
-	return name;
-}
 
 bool has_administrator_rights()
 {
@@ -103,6 +79,230 @@ struct Handle
 	Handle(const Handle &) = delete;
 	Handle &operator=(const Handle &) = delete;
 };
+
+struct StartupGuard
+{
+	Handle mutex{CreateMutexW(nullptr, FALSE, L"Local\\overlay_window_startup")};
+
+	StartupGuard()
+	{
+		if (!mutex.value)
+		{
+			fail("Синхронизация запуска", GetLastError());
+		}
+
+		const DWORD waited = WaitForSingleObject(mutex.value, STARTUP_TIMEOUT_MS);
+
+		if (waited != WAIT_OBJECT_0 && waited != WAIT_ABANDONED)
+		{
+			fail("Ожидание запуска предыдущего экземпляра", waited == WAIT_TIMEOUT ? ERROR_TIMEOUT : GetLastError());
+		}
+	}
+
+	~StartupGuard()
+	{
+		ReleaseMutex(mutex.value);
+	}
+};
+
+bool is_overlay_window(HWND window, DWORD pid)
+{
+	wchar_t name[256]{};
+	DWORD owner = 0;
+	GetWindowThreadProcessId(window, &owner);
+	constexpr LONG_PTR REQUIRED_STYLE = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+
+	return owner == pid && GetClassNameW(window, name, static_cast<int>(std::size(name))) && std::wcscmp(name, dps::OVERLAY_WINDOW_CLASS) == 0 && (GetWindowLongPtrW(window, GWL_EXSTYLE) & REQUIRED_STYLE) == REQUIRED_STYLE;
+}
+
+struct OverlayWindows
+{
+	std::vector<std::pair<DWORD, HWND>> owners;
+	std::exception_ptr error;
+};
+
+BOOL CALLBACK collect_overlay_window(HWND window, LPARAM context)
+{
+	DWORD pid = 0;
+	GetWindowThreadProcessId(window, &pid);
+
+	if (pid && is_overlay_window(window, pid))
+	{
+		auto &windows = *reinterpret_cast<OverlayWindows *>(context);
+
+		try
+		{
+			windows.owners.emplace_back(pid, window);
+		} catch (...)
+		{
+			// C++ exceptions must not cross a Win32 enumeration callback.
+			windows.error = std::current_exception();
+			return FALSE;
+		}
+	}
+
+	return TRUE;
+}
+
+std::wstring process_image_path(HANDLE process)
+{
+	std::wstring path(32768, L'\0'); // Extended-length Windows paths need more than MAX_PATH.
+	DWORD length = static_cast<DWORD>(path.size());
+
+	if (!QueryFullProcessImageNameW(process, 0, path.data(), &length))
+	{
+		fail("Путь процесса", GetLastError());
+	}
+
+	path.resize(length);
+
+	return path;
+}
+
+FILETIME process_creation_time(HANDLE process)
+{
+	FILETIME created{}, exited{}, kernel{}, user{};
+
+	if (!GetProcessTimes(process, &created, &exited, &kernel, &user))
+	{
+		fail("Время запуска процесса", GetLastError());
+	}
+
+	return created;
+}
+
+bool stop_previous_instances()
+{
+	const DWORD current_pid = GetCurrentProcessId();
+	const auto current_path = process_image_path(GetCurrentProcess());
+	const auto current_name = std::filesystem::path(current_path).filename().wstring();
+	const auto current_created = process_creation_time(GetCurrentProcess());
+	DWORD current_session = 0;
+
+	if (!ProcessIdToSessionId(current_pid, &current_session))
+	{
+		fail("Сеанс процесса", GetLastError());
+	}
+
+	OverlayWindows windows;
+
+	if (!EnumWindows(collect_overlay_window, reinterpret_cast<LPARAM>(&windows)))
+	{
+		if (windows.error)
+		{
+			std::rethrow_exception(windows.error);
+		}
+
+		fail("Список окон оверлея", GetLastError());
+	}
+
+	Handle snapshot(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
+
+	if (snapshot.value == INVALID_HANDLE_VALUE)
+	{
+		fail("Список процессов", GetLastError());
+	}
+
+	PROCESSENTRY32W entry{};
+	entry.dwSize = sizeof(entry);
+
+	if (!Process32FirstW(snapshot.value, &entry))
+	{
+		fail("Чтение списка процессов", GetLastError());
+	}
+
+	do
+	{
+		const auto named_window = std::find_if(windows.owners.begin(), windows.owners.end(), [&](const auto &owner) {
+			return owner.first == entry.th32ProcessID && is_overlay_window(owner.second, owner.first);
+		});
+
+		if (entry.th32ProcessID == current_pid || (named_window == windows.owners.end() && _wcsicmp(entry.szExeFile, current_name.c_str()) != 0))
+		{
+			continue;
+		}
+
+		DWORD session = 0;
+
+		if (!ProcessIdToSessionId(entry.th32ProcessID, &session))
+		{
+			const DWORD error = GetLastError();
+
+			if (error == ERROR_INVALID_PARAMETER)
+			{
+				continue; // The process exited after the snapshot.
+			}
+
+			fail("Сеанс процесса", error);
+		}
+
+		if (session != current_session)
+		{
+			continue;
+		}
+
+		Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE, FALSE, entry.th32ProcessID));
+
+		if (!process.value)
+		{
+			const DWORD error = GetLastError();
+
+			if (error == ERROR_INVALID_PARAMETER)
+			{
+				continue;
+			}
+
+			fail("Открытие предыдущего экземпляра", error);
+		}
+
+		try
+		{
+			const bool same_path = _wcsicmp(process_image_path(process.value).c_str(), current_path.c_str()) == 0;
+			const bool same_overlay = named_window != windows.owners.end() && is_overlay_window(named_window->second, entry.th32ProcessID);
+
+			if (!same_path && !same_overlay)
+			{
+				continue;
+			}
+
+			const auto created = process_creation_time(process.value);
+			const LONG order = CompareFileTime(&created, &current_created);
+
+			// Concurrent launches must not kill a newer copy. PID breaks equal-time ties.
+			if (order > 0 || (order == 0 && entry.th32ProcessID > current_pid))
+			{
+				return false; // A later launch already owns the overlay.
+			}
+
+			if (!TerminateProcess(process.value, 0))
+			{
+				fail("Завершение предыдущего экземпляра", GetLastError());
+			}
+		} catch (const std::exception &)
+		{
+			// An exiting process can reject queries/termination before its handle signals.
+			if (WaitForSingleObject(process.value, PROCESS_EXIT_TIMEOUT_MS) != WAIT_OBJECT_0)
+			{
+				throw;
+			}
+		}
+
+		// TerminateProcess is asynchronous: do not create a new overlay before exit.
+		const DWORD waited = WaitForSingleObject(process.value, PROCESS_EXIT_TIMEOUT_MS);
+
+		if (waited != WAIT_OBJECT_0)
+		{
+			fail("Ожидание завершения предыдущего экземпляра", waited == WAIT_TIMEOUT ? ERROR_TIMEOUT : GetLastError());
+		}
+	} while (Process32NextW(snapshot.value, &entry));
+
+	if (GetLastError() != ERROR_NO_MORE_FILES)
+	{
+		fail("Чтение списка процессов", GetLastError());
+	}
+
+	return true;
+}
 
 struct Winsock
 {
@@ -1432,13 +1632,34 @@ int run(const Options &options, dps::Overlay &overlay)
 
 int main(int argc, char **argv)
 {
-	// Single-instance guard: a second copy finds the mutex already held and exits
-	// silently. The handle stays open until the process ends, releasing the mutex.
-	Handle single_instance(CreateMutexW(nullptr, FALSE, single_instance_mutex_name().c_str()));
+	std::optional<StartupGuard> startup;
 
-	if (!single_instance.value || GetLastError() == ERROR_ALREADY_EXISTS)
+	try
 	{
-		return 0;
+		// Keep renamed launches serialized until a window makes their owner discoverable.
+		startup.emplace();
+
+		if (!stop_previous_instances())
+		{
+			return 0;
+		}
+	} catch (const std::exception &error)
+	{
+		startup.reset();
+		OutputDebugStringA(error.what());
+		const int length = MultiByteToWideChar(CP_UTF8, 0, error.what(), -1, nullptr, 0);
+		std::wstring detail(static_cast<std::size_t>(length), L'\0');
+
+		if (length)
+		{
+			MultiByteToWideChar(CP_UTF8, 0, error.what(), -1, detail.data(), length);
+			detail.pop_back();
+		}
+
+		const auto message = L"Не удалось перезапустить оверлей.\n" + detail + L"\nЗакройте предыдущий экземпляр вручную и повторите запуск.";
+		MessageBoxW(nullptr, message.c_str(), L"Ошибка запуска", MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
+
+		return 1;
 	}
 
 	try
@@ -1452,6 +1673,7 @@ int main(int argc, char **argv)
 			// A bad command line surfaces through the overlay like any other error,
 			// so the message is visible instead of lost to the debugger.
 			dps::Overlay overlay;
+			startup.reset();
 			overlay.showError(error.what());
 
 			while (!overlay.closed())
@@ -1463,6 +1685,7 @@ int main(int argc, char **argv)
 		}
 
 		dps::Overlay overlay;
+		startup.reset();
 		try
 		{
 			if (!has_administrator_rights())

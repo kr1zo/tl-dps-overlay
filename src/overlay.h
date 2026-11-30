@@ -29,6 +29,8 @@ struct IStream;
 namespace dps
 {
 
+inline constexpr wchar_t OVERLAY_WINDOW_CLASS[] = L"overlay_window";
+
 struct OverlayAnimation;
 
 // Capture backend selected by the mode button. Npcap is the default; the raw
@@ -87,8 +89,15 @@ private:
 	void run();
 	void render() noexcept;
 	void render_frame();
+	int measure_message_height(const std::wstring &message, int width);
+	void update_zoom(int pointer_x);
+	void finish_zoom_drag(bool apply);
+	void update_splitter(int pointer_x);
+	void finish_splitter_drag();
+	void update_window_drag(POINT screen_point) noexcept;
+	void finish_window_drag();
 	bool copy_screenshot();
-	bool prepare_render_target(int height);
+	bool prepare_render_target(int width, int height);
 	void release_render_target();
 	void release_render_resources();
 	void request_reset()
@@ -115,9 +124,26 @@ private:
 	std::string recording_error;
 	std::promise<void> ready_promise;
 	std::thread window_thread;
-	bool pinned = false;				 // unlocked by default; restored from the registry in run()
+	bool pinned = false;				 // unlocked by default; restored from settings in run()
 	bool include_periodic_damage = true; // presentation only, owned by the window thread
 	double close_after = 0.0;			 // window-thread deadline for the close button's feedback
+	bool rendering = false;
+	int minimum_width = 0;
+	int minimum_logical_width = 0;
+	int minimum_height = 0;
+	int minimum_message_height = 0;
+	LRESULT resize_edge = HTNOWHERE; // preserves the opposite edge when wrapping raises the minimum height
+	int zoom_percent = 100;
+	int pending_zoom_percent = 100;
+	bool zoom_dragging = false;
+	RECT zoom_drag_track{}; // physical track frozen for the gesture, even if the window grows
+	int preferred_contribution_width = 178;
+	RECT splitter_rect{};
+	bool splitter_dragging = false;
+	int splitter_grab_offset = 0;
+	bool window_dragging = false;
+	POINT window_drag_origin{};
+	RECT window_drag_rect{};
 
 	// GDI+ and layered-window rendering state (owned by the message thread).
 	ULONG_PTR gdiplus_token = 0;

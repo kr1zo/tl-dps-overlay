@@ -1200,8 +1200,9 @@ void Decoder::observe_defense_result(const DamageEvent &event, double seconds)
 		return;
 	}
 
-	const bool hurt = event.has_passed_damage ? event.passed_damage > 0 : event.damage > 0;
-	const bool zero = event.has_damage && event.damage == 0 && !hurt;
+	// A shield can absorb a landed Q completely without making it a successful defense.
+	const bool damaging_hit = event.damage > 0 || (event.has_passed_damage && event.passed_damage > 0);
+	const bool zero = event.has_damage && !damaging_hit;
 	DefensePhase phase;
 
 	if (zero && event.has_hit_result && (event.hit_result == 14 || event.hit_result == 13))
@@ -1209,7 +1210,7 @@ void Decoder::observe_defense_result(const DamageEvent &event, double seconds)
 		phase = event.hit_result == 14 ? DefensePhase::PERFECT : DefensePhase::DEFENCE;
 	} else
 	{
-		if (!hurt)
+		if (!damaging_hit)
 		{
 			// Outcome 12 is deliberately not interpreted as success or failure.
 			return;

@@ -31,16 +31,14 @@ namespace dps
 namespace
 {
 
-constexpr wchar_t CLASS_NAME[] = L"overlay_window";
-constexpr DWORD WINDOW_STYLE = WS_POPUP; // borderless; WM_NCHITTEST supplies the dragging
+constexpr DWORD WINDOW_STYLE = WS_POPUP;
 constexpr DWORD WINDOW_EX_STYLE = WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
 
 // Layout, in logical pixels.
-constexpr int WIDTH = 500;
-constexpr int MAX_HEIGHT = 1000;
+constexpr int DEFAULT_WIDTH = 500;
 constexpr int MARGIN = 4;
 constexpr int ROW_HEIGHT = 30;
-constexpr int MAX_PLAYERS = 40;
+constexpr int LIST_BOTTOM_PADDING = 12;
 constexpr int BAR_H = 4;
 constexpr int BAR_LABEL_H = 18;
 constexpr int BAR_GAP = 2;
@@ -86,11 +84,12 @@ const Color HEAL_BAR_GREEN(255, 88, 176, 104);
 const Color STALE_GRAY(255, 136, 142, 148);
 const Color Q_INDICATOR_VIOLET(255, 205, 105, 255);
 const Color CONTROL_ON_GREEN(255, 95, 204, 138);
+const Color PANEL_BACKGROUND(200, 16, 18, 22);
+const Color SPLITTER_COLOR(200, 136, 142, 148);
 
 // list column widths include the role icon and text padding
 constexpr int RANK_W = 26;
 constexpr int RANK_ICON_SIZE = 24;
-constexpr int NAME_W = 196;
 constexpr int WEAPON_ICON = 18;	 // each equipped-weapon icon, drawn at the name column's left edge
 constexpr int WEAPON_GAP = 2;	 // gap between the two weapon icons
 constexpr int ICON_NAME_GAP = 2; // gap between the icons and the name text
@@ -98,10 +97,12 @@ constexpr int DPS_W = 84;		 // keep the /s suffix at the normal font size for ty
 constexpr int RANK_X = MARGIN;
 constexpr int NAME_X = RANK_X + RANK_W;
 constexpr int COLUMN_GAP = 4;
-constexpr int BAR_X = NAME_X + NAME_W + COLUMN_GAP;
-constexpr int DPS_X = WIDTH - MARGIN - DPS_W;
-constexpr int BAR_W = DPS_X - COLUMN_GAP - BAR_X;
-constexpr int DAMAGE_PERCENT_W = 40;	// fixed space for 100%; amounts share the remaining width
+constexpr int SPLITTER_WIDTH = 2;
+constexpr int SPLITTER_HIT_HALF_WIDTH = 10;
+constexpr int BAR_W = 178; // Minimum contribution width also defines the number-cell proportions.
+constexpr int NAME_ICON_W = 2 * WEAPON_ICON + WEAPON_GAP + ICON_NAME_GAP;
+constexpr int FIXED_ROW_W = NAME_X + NAME_ICON_W + 2 * COLUMN_GAP + BAR_W + DPS_W + MARGIN;
+constexpr int DAMAGE_PERCENT_W = 40;	// minimum percentage cell; amounts share the remaining width
 constexpr float BAR_LABEL_INSET = 3.0f; // leave room for each value's outline
 
 // Screenshot and reset sit on the left; DoT, capture mode, lock and close on the right.
@@ -136,13 +137,130 @@ constexpr int DEATH_SKULL = 16;				  // death skull icon, centred in the death r
 constexpr int DEATH_SKULL_GAP = 3;			  // gap between the rank digits and the skull
 constexpr int HP_BAR_Y = NAME_Y + NAME_ROW_H; // 52: death-row top (also the no-row HP bar position)
 constexpr int HP_BAR_H = 22;
-// The HP bar ends where the list damage bars end so the two bars align.
-constexpr int HP_BAR_RIGHT = BAR_X + BAR_W; // 408
+// Embedded animation tiles keep their source size when the HP bar changes width.
+constexpr int HP_TEXTURE_W = DEFAULT_WIDTH - MARGIN - DPS_W - COLUMN_GAP - MARGIN;
 // The death row is always reserved once combat is shown, so the HP bar and the
 // list below it never shift when the first marker appears.
 constexpr int HP_BAR_Y_WITH_DEATH = HP_BAR_Y + DEATH_ROW_H + DEATH_ROW_GAP; // 74
 constexpr int HEADER_HEIGHT = HP_BAR_Y_WITH_DEATH + HP_BAR_H + 4;			// 100: header with the reserved death row
 constexpr float HP_PERCENT_GAP = 6.0f;
+constexpr int DEFAULT_HEIGHT = 340;
+constexpr int RESIZE_EDGE = MARGIN;
+constexpr int MIN_ZOOM = 50;
+constexpr int MAX_ZOOM = 150;
+constexpr int DEFAULT_ZOOM = 100;
+constexpr int ZOOM_CONTROL_W = 128;
+constexpr int ZOOM_LABEL_W = 44;
+
+int physical_extent(int logical, int zoom)
+{
+	const auto pixels = (static_cast<long long>(logical) * zoom + 99) / 100;
+
+	if (pixels > std::numeric_limits<int>::max())
+	{
+		throw std::runtime_error("Overlay dimensions exceed Windows coordinates");
+	}
+
+	return static_cast<int>(pixels);
+}
+
+int logical_extent(int physical, int zoom)
+{
+	return static_cast<int>(std::min(static_cast<long long>(physical) * 100 / zoom, static_cast<long long>(std::numeric_limits<int>::max())));
+}
+
+RECT physical_rect(const RECT &logical, int zoom)
+{
+	return RECT{static_cast<LONG>(static_cast<long long>(logical.left) * zoom / 100), static_cast<LONG>(static_cast<long long>(logical.top) * zoom / 100), physical_extent(logical.right, zoom), physical_extent(logical.bottom, zoom)};
+}
+
+POINT logical_point(POINT physical, int zoom)
+{
+	return POINT{static_cast<LONG>(std::floor(static_cast<double>(physical.x) * 100 / zoom)), static_cast<LONG>(std::floor(static_cast<double>(physical.y) * 100 / zoom))};
+}
+
+struct Layout
+{
+	int width;
+	int contribution_width = BAR_W;
+
+	int dps_x() const
+	{
+		return width - MARGIN - DPS_W;
+	}
+
+	int bar_x() const
+	{
+		return dps_x() - COLUMN_GAP - contribution_width;
+	}
+
+	int name_width() const
+	{
+		return bar_x() - COLUMN_GAP - NAME_X;
+	}
+
+	int hp_right() const
+	{
+		return bar_x() + contribution_width;
+	}
+};
+
+HCURSOR window_resize_cursor(LRESULT edge)
+{
+	int cursor = 0;
+
+	switch (edge)
+	{
+		case HTLEFT:
+		case HTRIGHT:
+			cursor = 32644; // IDC_SIZEWE
+			break;
+		case HTTOP:
+		case HTBOTTOM:
+			cursor = 32645; // IDC_SIZENS
+			break;
+		case HTTOPLEFT:
+		case HTBOTTOMRIGHT:
+			cursor = 32642; // IDC_SIZENWSE
+			break;
+		case HTTOPRIGHT:
+		case HTBOTTOMLEFT:
+			cursor = 32643; // IDC_SIZENESW
+			break;
+		default:
+			return nullptr;
+	}
+
+	return LoadCursorW(nullptr, MAKEINTRESOURCEW(cursor));
+}
+
+bool splitter_hit_test(const RECT &rect, POINT point)
+{
+	const LONG center = rect.left + (rect.right - rect.left) / 2;
+	const RECT hit{center - SPLITTER_HIT_HALF_WIDTH, rect.top, center + SPLITTER_HIT_HALF_WIDTH, rect.bottom};
+
+	return PtInRect(&hit, point) != FALSE;
+}
+
+LRESULT resize_hit_test(POINT point, int width, int height, int edge = RESIZE_EDGE)
+{
+	const bool left = point.x < edge;
+	const bool right = point.x >= width - edge;
+	const bool top = point.y < edge;
+	const bool bottom = point.y >= height - edge;
+
+	if (top)
+	{
+		return left ? HTTOPLEFT : (right ? HTTOPRIGHT : HTTOP);
+	}
+
+	if (bottom)
+	{
+		return left ? HTBOTTOMLEFT : (right ? HTBOTTOMRIGHT : HTBOTTOM);
+	}
+
+	return left ? HTLEFT : (right ? HTRIGHT : HTCLIENT);
+}
 
 // Rounded-corner radii: a medium rounding — neither square nor a pill. The small
 // controls and bars share one radius; the large unlocked backdrop gets a bigger one.
@@ -261,7 +379,7 @@ void draw_q_indicator(Graphics &g, const RectF &hp_bar, double age)
 	g.DrawEllipse(&border, circle);
 }
 
-void draw_q_ripple(Graphics &g, const RectF &hp_bar, int height, double age)
+void draw_q_ripple(Graphics &g, const RectF &hp_bar, int width, int height, double age)
 {
 	if (age < 0.0 || age >= Q_RIPPLE_SECONDS)
 	{
@@ -270,7 +388,7 @@ void draw_q_ripple(Graphics &g, const RectF &hp_bar, int height, double age)
 
 	const PointF center = q_center(hp_bar);
 	// Leave room for the outer stroke even in a short, header-only window.
-	const float edge = std::min({center.X - MARGIN, WIDTH - MARGIN - center.X, center.Y - 2.0f, static_cast<float>(height) - 2.0f - center.Y});
+	const float edge = std::min({center.X - MARGIN, width - MARGIN - center.X, center.Y - 2.0f, static_cast<float>(height) - 2.0f - center.Y});
 	const float max_diameter = std::min(130.0f, edge * 2.0f - 6.0f);
 
 	if (max_diameter <= 24.0f)
@@ -298,9 +416,9 @@ void draw_q_ripple(Graphics &g, const RectF &hp_bar, int height, double age)
 	}
 }
 
-void draw_target_line(Graphics &g, const wchar_t *target, double elapsed, const FontFamily *family)
+void draw_target_line(Graphics &g, const wchar_t *target, double elapsed, const FontFamily *family, int width)
 {
-	constexpr float CONTENT_WIDTH = WIDTH - 2 * MARGIN;
+	const float content_width = static_cast<float>(width - 2 * MARGIN);
 	constexpr float TIMER_GAP = 8.0f;
 	const std::wstring timer = format_timer(elapsed);
 	Color timer_color = WHITE_TEXT;
@@ -321,42 +439,83 @@ void draw_target_line(Graphics &g, const wchar_t *target, double elapsed, const 
 	target_format.SetTrimming(StringTrimmingEllipsisCharacter);
 	target_format.SetLineAlignment(StringAlignmentCenter);
 	const float name_x = MARGIN + CYCLE_BUTTON + CYCLE_GAP;
-	const float target_width = CONTENT_WIDTH - (CYCLE_BUTTON + CYCLE_GAP) - std::ceil(timer_bounds.Width) - TIMER_GAP;
+	const float target_width = content_width - (CYCLE_BUTTON + CYCLE_GAP) - std::ceil(timer_bounds.Width) - TIMER_GAP;
 	draw_text_label(g, target, family, TEXT_SIZE, Color(255, 240, 242, 245), RectF(name_x, NAME_Y + center_nudge(TEXT_SIZE), target_width, HP_BAR_Y - NAME_Y), &target_format);
 
 	StringFormat timer_format(StringFormatFlagsNoWrap | StringFormatFlagsNoClip);
 	timer_format.SetAlignment(StringAlignmentFar);
 	timer_format.SetLineAlignment(StringAlignmentCenter);
-	draw_text_label(g, timer.c_str(), family, TEXT_SIZE, timer_color, RectF(MARGIN, NAME_Y + center_nudge(TEXT_SIZE), CONTENT_WIDTH, HP_BAR_Y - NAME_Y), &timer_format);
+	draw_text_label(g, timer.c_str(), family, TEXT_SIZE, timer_color, RectF(MARGIN, NAME_Y + center_nudge(TEXT_SIZE), content_width, HP_BAR_Y - NAME_Y), &timer_format);
 }
 
 // Shared edge spacing keeps rendering and both windows' hit rectangles aligned.
-RECT close_rect()
+RECT close_rect(int width)
 {
-	const int right = WIDTH - BUTTON_EDGE;
+	const int right = width - BUTTON_EDGE;
 
 	return RECT{right - BUTTON, BUTTON_ROW_TOP, right, BUTTON_ROW_TOP + BUTTON};
 }
 
-RECT pin_rect()
+RECT pin_rect(int width)
 {
-	const int right = close_rect().left - BUTTON_GAP;
+	const int right = close_rect(width).left - BUTTON_GAP;
 
 	return RECT{right - BUTTON, BUTTON_ROW_TOP, right, BUTTON_ROW_TOP + BUTTON};
 }
 
-RECT mode_rect()
+RECT mode_rect(int width)
 {
-	const int right = pin_rect().left - BUTTON_GAP;
+	const int right = pin_rect(width).left - BUTTON_GAP;
 
 	return RECT{right - BUTTON, BUTTON_ROW_TOP, right, BUTTON_ROW_TOP + BUTTON};
 }
 
-RECT dot_rect()
+RECT dot_rect(int width)
 {
-	const int right = mode_rect().left - BUTTON_GAP;
+	const int right = mode_rect(width).left - BUTTON_GAP;
 
 	return RECT{right - BUTTON, BUTTON_ROW_TOP, right, BUTTON_ROW_TOP + BUTTON};
+}
+
+RECT zoom_rect(int width)
+{
+	const int right = dot_rect(width).left - BUTTON_GAP;
+
+	return RECT{right - ZOOM_CONTROL_W, BUTTON_ROW_TOP, right, BUTTON_ROW_TOP + BUTTON};
+}
+
+RECT zoom_track_rect(int width)
+{
+	RECT rect = zoom_rect(width);
+	rect.left += ZOOM_LABEL_W;
+	// Leave room for the thumb at both ends without reducing the hit height.
+	const int thumb_radius = 5;
+	rect.left += thumb_radius;
+	rect.right -= thumb_radius;
+
+	return rect;
+}
+
+void draw_zoom(Graphics &g, const FontFamily *family, int width, int zoom)
+{
+	const RECT rect = zoom_rect(width);
+	const RECT track = zoom_track_rect(width);
+	const auto label = std::to_wstring(zoom) + L'%';
+	StringFormat format(StringFormatFlagsNoWrap);
+	format.SetLineAlignment(StringAlignmentCenter);
+	const float size = DAMAGE_PERCENT_SIZE;
+	draw_text_label(g, label.c_str(), family, size, WHITE_TEXT, RectF(static_cast<float>(rect.left), rect.top + center_nudge(size), ZOOM_LABEL_W, BUTTON), &format);
+	const float left = static_cast<float>(track.left);
+	const float y = (track.top + track.bottom) * 0.5f;
+	const float thumb_x = left + static_cast<float>(track.right - track.left) * (zoom - MIN_ZOOM) / (MAX_ZOOM - MIN_ZOOM);
+	const Pen rail(Color(255, 92, 102, 116), 2.0f);
+	const Pen filled(Color(255, 125, 194, 232), 2.0f);
+	g.DrawLine(&rail, left, y, static_cast<float>(track.right), y);
+	g.DrawLine(&filled, left, y, thumb_x, y);
+	const SolidBrush thumb(WHITE_TEXT);
+	const Pen outline(OUTLINE_COLOR, 1.0f);
+	g.FillEllipse(&thumb, thumb_x - 4.0f, y - 4.0f, 8.0f, 8.0f);
+	g.DrawEllipse(&outline, thumb_x - 4.0f, y - 4.0f, 8.0f, 8.0f);
 }
 
 RECT screenshot_rect()
@@ -369,11 +528,6 @@ RECT reset_rect()
 	const int left = screenshot_rect().right + BUTTON_GAP;
 
 	return RECT{left, BUTTON_ROW_TOP, left + BUTTON, BUTTON_ROW_TOP + BUTTON};
-}
-
-SIZE button_row_size()
-{
-	return SIZE{WIDTH, BUTTON_ROW_TOP + BUTTON};
 }
 
 // The target-cycle button, left of the target name and vertically centred in the
@@ -397,9 +551,9 @@ std::wstring grouped(std::uint64_t value)
 	return text;
 }
 
-void draw_hp_bar(Graphics &g, const CombatSummary &summary, const FontFamily *family, float bar_y)
+void draw_hp_bar(Graphics &g, const CombatSummary &summary, const FontFamily *family, float bar_y, const Layout &layout)
 {
-	const RectF bar(MARGIN, bar_y, HP_BAR_RIGHT - MARGIN, HP_BAR_H);
+	const RectF bar(MARGIN, bar_y, static_cast<float>(layout.hp_right() - MARGIN), HP_BAR_H);
 
 	const bool has_fraction = summary.has_target_hp && summary.target_max_hp > 0;
 	const double fraction = has_fraction
@@ -417,15 +571,15 @@ void draw_hp_bar(Graphics &g, const CombatSummary &summary, const FontFamily *fa
 	// Right-align the percent to the content edge, like the DPS column and the
 	// combat timer, while leaving the shortened HP bar's right edge clear.
 	const float percent_left = bar.GetRight() + HP_PERCENT_GAP;
-	const RectF percent_layout(percent_left, bar.Y + center_nudge(TEXT_SIZE), WIDTH - MARGIN - percent_left, bar.Height);
+	const RectF percent_layout(percent_left, bar.Y + center_nudge(TEXT_SIZE), layout.width - MARGIN - percent_left, bar.Height);
 	draw_text_label(g, percent.c_str(), family, TEXT_SIZE, WHITE_TEXT, percent_layout, &format);
 }
 
 // Keep the slash centred independently of the two values. Draw last above the
 // damage-share outlines and death-marker lines that cross the HP bar.
-void draw_hp_values(Graphics &g, const CombatSummary &summary, const FontFamily *family, float bar_y)
+void draw_hp_values(Graphics &g, const CombatSummary &summary, const FontFamily *family, float bar_y, const Layout &layout)
 {
-	const RectF bar(MARGIN, bar_y, HP_BAR_RIGHT - MARGIN, HP_BAR_H);
+	const RectF bar(MARGIN, bar_y, static_cast<float>(layout.hp_right() - MARGIN), HP_BAR_H);
 
 	if (!summary.has_target_hp && !summary.target_max_hp)
 	{
@@ -725,6 +879,15 @@ double share_fraction(std::uint64_t damage, std::uint64_t total)
 class NumericAtlas
 {
 public:
+	void setDensity(int value)
+	{
+		if (density != value)
+		{
+			colors.clear();
+			density = value;
+		}
+	}
+
 	void draw(Graphics &g, const std::wstring &text, const FontFamily *family, Color color, const RectF &layout, StringAlignment alignment, float text_size = TEXT_SIZE)
 	{
 		if (advance == 0.0f)
@@ -739,7 +902,7 @@ public:
 
 		if (!atlas)
 		{
-			auto next = std::make_unique<Bitmap>(CELL_W * static_cast<int>(GLYPHS.size()), CELL_H, PixelFormat32bppPARGB);
+			auto next = std::make_unique<Bitmap>(CELL_W * static_cast<int>(GLYPHS.size()) * density, CELL_H * density, PixelFormat32bppPARGB);
 
 			if (next->GetLastStatus() != Ok)
 			{
@@ -748,6 +911,7 @@ public:
 
 			Graphics paint(next.get());
 			paint.Clear(Color(0, 0, 0, 0));
+			paint.ScaleTransform(static_cast<float>(density), static_cast<float>(density));
 			paint.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
 			StringFormat format(StringFormat::GenericTypographic());
 			format.SetFormatFlags(StringFormatFlagsNoWrap | StringFormatFlagsNoClip);
@@ -782,7 +946,7 @@ public:
 
 			if (index != std::wstring_view::npos)
 			{
-				g.DrawImage(atlas.get(), RectF(x - 2.0f * scale, top, CELL_W * scale, CELL_H * scale), static_cast<float>(index * CELL_W), 0.0f, static_cast<float>(CELL_W), static_cast<float>(CELL_H), UnitPixel);
+				g.DrawImage(atlas.get(), RectF(x - 2.0f * scale, top, CELL_W * scale, CELL_H * scale), static_cast<float>(index * CELL_W * density), 0.0f, static_cast<float>(CELL_W * density), static_cast<float>(CELL_H * density), UnitPixel);
 			}
 
 			x += advance * scale;
@@ -794,6 +958,7 @@ private:
 	static constexpr int CELL_W = 16;
 	static constexpr int CELL_H = 26;
 	float advance = 0.0f;
+	int density = 1;
 	std::map<ARGB, std::unique_ptr<Bitmap>> colors;
 };
 
@@ -828,7 +993,7 @@ void draw_bar_glint(Graphics &g, const RectF &bar, float fraction, double phase)
 	g.Restore(saved);
 }
 
-void draw_defense_glass(Graphics &g, float row_y, const DefenseIndicator &indicator)
+void draw_defense_glass(Graphics &g, float row_y, const DefenseIndicator &indicator, const Layout &layout)
 {
 	if (indicator.remaining <= 0.0)
 	{
@@ -841,7 +1006,7 @@ void draw_defense_glass(Graphics &g, float row_y, const DefenseIndicator &indica
 	const double age = indicator.age;
 	const double flash = active ? 0.0 : std::pow(std::max(0.0, 1.0 - std::max(0.0, age - DEFENSE_FLASH_HOLD_SECONDS) / (DEFENSE_FLASH_SECONDS - DEFENSE_FLASH_HOLD_SECONDS)), 2.0);
 	const float name_x = NAME_X + 2 * WEAPON_ICON + WEAPON_GAP + ICON_NAME_GAP;
-	const RectF pane(name_x, row_y + 2.0f, NAME_X + NAME_W - name_x, ROW_HEIGHT - 4.0f);
+	const RectF pane(name_x, row_y + 2.0f, NAME_X + layout.name_width() - name_x, ROW_HEIGHT - 4.0f);
 	const auto tint = [&](double alpha, bool pale = false) {
 		const BYTE visible_alpha = static_cast<BYTE>(std::clamp(alpha, 0.0, 255.0));
 
@@ -870,20 +1035,23 @@ void draw_defense_glass(Graphics &g, float row_y, const DefenseIndicator &indica
 	const SolidBrush upper(tint(23.0 + 22.0 * flash, true));
 	g.FillRectangle(&upper, pane.X, pane.Y, pane.Width, pane.Height * 0.44f);
 
-	// A continuous reflection reverses direction instead of resetting offscreen.
-	const float sweep = static_cast<float>((1.0 - std::cos(age * 2.0 * 3.141592653589793 / DEFENSE_GLINT_SECONDS)) * 0.5);
-	constexpr float REFLECTION_HALF_WIDTH = 22.0f;
-	constexpr float REFLECTION_SLANT = 13.0f;
-	const float x = pane.X + REFLECTION_HALF_WIDTH + REFLECTION_SLANT + sweep * (pane.Width - 2.0f * REFLECTION_HALF_WIDTH - REFLECTION_SLANT);
+	if (!broken)
+	{
+		// A continuous reflection reverses direction instead of resetting offscreen.
+		const float sweep = static_cast<float>((1.0 - std::cos(age * 2.0 * 3.141592653589793 / DEFENSE_GLINT_SECONDS)) * 0.5);
+		constexpr float REFLECTION_HALF_WIDTH = 22.0f;
+		constexpr float REFLECTION_SLANT = 13.0f;
+		const float x = pane.X + REFLECTION_HALF_WIDTH + REFLECTION_SLANT + sweep * (pane.Width - 2.0f * REFLECTION_HALF_WIDTH - REFLECTION_SLANT);
 
-	const Color reflection = perfect ? Color(120, 240, 211, 255) : tint(100.0, true);
-	draw_soft_glint(g, pane, x, 2.0f * REFLECTION_HALF_WIDTH, REFLECTION_SLANT, reflection);
-	// Separate spectral fringes from the bright core so the colors remain visible.
-	// Compensate for the impact overlay that dims the result's spectral colors.
-	const double spectrum_gain = active ? 1.0 : 1.35 + 0.45 * flash;
-	draw_soft_glint(g, pane, x - 14.0f, 20.0f, REFLECTION_SLANT, Color(static_cast<BYTE>(65.0 * spectrum_gain), 255, 85, 115));
-	draw_soft_glint(g, pane, x, 18.0f, REFLECTION_SLANT, Color(static_cast<BYTE>(40.0 * spectrum_gain), 95, 255, 140));
-	draw_soft_glint(g, pane, x + 14.0f, 20.0f, REFLECTION_SLANT, Color(static_cast<BYTE>(65.0 * spectrum_gain), 95, 145, 255));
+		const Color reflection = perfect ? Color(120, 240, 211, 255) : tint(100.0, true);
+		draw_soft_glint(g, pane, x, 2.0f * REFLECTION_HALF_WIDTH, REFLECTION_SLANT, reflection);
+		// Separate spectral fringes from the bright core so the colors remain visible.
+		// Compensate for the impact overlay that dims the result's spectral colors.
+		const double spectrum_gain = active ? 1.0 : 1.35 + 0.45 * flash;
+		draw_soft_glint(g, pane, x - 14.0f, 20.0f, REFLECTION_SLANT, Color(static_cast<BYTE>(65.0 * spectrum_gain), 255, 85, 115));
+		draw_soft_glint(g, pane, x, 18.0f, REFLECTION_SLANT, Color(static_cast<BYTE>(40.0 * spectrum_gain), 95, 255, 140));
+		draw_soft_glint(g, pane, x + 14.0f, 20.0f, REFLECTION_SLANT, Color(static_cast<BYTE>(65.0 * spectrum_gain), 95, 145, 255));
+	}
 
 	if (flash > 0.0)
 	{
@@ -895,19 +1063,21 @@ void draw_defense_glass(Graphics &g, float row_y, const DefenseIndicator &indica
 	g.Restore(saved);
 }
 
-void draw_contributions(Graphics &g, const FontFamily *family, const CasterStat &stat, std::uint64_t total_damage, std::uint64_t total_healing, Color player_color, float row_y, NumericAtlas &numbers, double glint_phase, double damage_share)
+void draw_contributions(Graphics &g, const FontFamily *family, const CasterStat &stat, std::uint64_t total_damage, std::uint64_t total_healing, Color player_color, float row_y, NumericAtlas &numbers, double glint_phase, double damage_share, const Layout &layout)
 {
-	const RectF damage_bar(static_cast<float>(BAR_X), row_y + BAR_LABEL_H, static_cast<float>(BAR_W), static_cast<float>(BAR_H));
+	const RectF damage_bar(static_cast<float>(layout.bar_x()), row_y + BAR_LABEL_H, static_cast<float>(layout.contribution_width), static_cast<float>(BAR_H));
 	const RectF heal_bar(damage_bar.X, damage_bar.Y + BAR_H + BAR_GAP, damage_bar.Width, damage_bar.Height);
 	const float damage_fraction = static_cast<float>(std::clamp(share_fraction(stat.damage, total_damage), 0.0, 1.0));
 	const float heal_fraction = static_cast<float>(std::clamp(share_fraction(stat.healing, total_healing), 0.0, 1.0));
 	draw_rounded_bar(g, damage_bar, BAR_CORNER_RADIUS, damage_fraction, player_color);
 	draw_bar_glint(g, damage_bar, damage_fraction, glint_phase);
 	const Color damage_text = lighten(player_color, DAMAGE_TEXT_LIGHTEN);
-	const float value_width = (BAR_W - DAMAGE_PERCENT_W) * 0.5f;
-	const RectF percent_label(BAR_X + BAR_LABEL_INSET, row_y, DAMAGE_PERCENT_W - 2.0f * BAR_LABEL_INSET, BAR_LABEL_H);
-	const RectF damage_label(BAR_X + DAMAGE_PERCENT_W + BAR_LABEL_INSET, row_y, value_width - 2.0f * BAR_LABEL_INSET, BAR_LABEL_H);
-	const RectF healing_label(BAR_X + value_width + DAMAGE_PERCENT_W + BAR_LABEL_INSET, row_y, value_width - 2.0f * BAR_LABEL_INSET, BAR_LABEL_H);
+	const float column_scale = static_cast<float>(layout.contribution_width) / BAR_W;
+	const float percent_width = DAMAGE_PERCENT_W * column_scale;
+	const float value_width = (BAR_W - DAMAGE_PERCENT_W) * 0.5f * column_scale;
+	const RectF percent_label(layout.bar_x() + BAR_LABEL_INSET, row_y, percent_width - 2.0f * BAR_LABEL_INSET, BAR_LABEL_H);
+	const RectF damage_label(layout.bar_x() + percent_width + BAR_LABEL_INSET, row_y, value_width - 2.0f * BAR_LABEL_INSET, BAR_LABEL_H);
+	const RectF healing_label(layout.bar_x() + value_width + percent_width + BAR_LABEL_INSET, row_y, value_width - 2.0f * BAR_LABEL_INSET, BAR_LABEL_H);
 
 	numbers.draw(g, compact_value(stat.damage), family, damage_text, damage_label, StringAlignmentNear);
 
@@ -1533,8 +1703,7 @@ std::wstring settings_path()
 	return path;
 }
 
-// Optional trailing values keep older configs compatible: mode (0 = Npcap,
-// 1 = raw), then DoT visibility (1 = on). Missing DoT visibility defaults to on.
+// Optional trailing values keep older configs compatible: mode, DoT, size, zoom, column.
 struct Settings
 {
 	int x = 24;
@@ -1542,6 +1711,10 @@ struct Settings
 	bool locked = false;
 	CaptureMode mode = CaptureMode::Npcap;
 	bool include_periodic_damage = true;
+	int width = DEFAULT_WIDTH;
+	int height = DEFAULT_HEIGHT;
+	int zoom = DEFAULT_ZOOM;
+	int contribution_width = BAR_W;
 };
 
 // The capture thread's startup fallback can overlap window-thread setting changes.
@@ -1563,7 +1736,7 @@ bool read_settings(Settings &settings)
 		return false;
 	}
 
-	char buffer[64];
+	char buffer[128];
 	DWORD read = 0;
 	const BOOL ok = ReadFile(file, buffer, sizeof(buffer) - 1, &read, nullptr);
 	CloseHandle(file);
@@ -1575,7 +1748,10 @@ bool read_settings(Settings &settings)
 
 	buffer[read] = '\0';
 	int parsed_x = 0, parsed_y = 0, parsed_locked = 0, parsed_mode = 0, parsed_periodic = 1;
-	const int count = sscanf_s(buffer, "%d %d %d %d %d", &parsed_x, &parsed_y, &parsed_locked, &parsed_mode, &parsed_periodic);
+	long long parsed_width = DEFAULT_WIDTH, parsed_height = DEFAULT_HEIGHT;
+	long long parsed_zoom = DEFAULT_ZOOM;
+	long long parsed_contribution_width = BAR_W;
+	const int count = sscanf_s(buffer, "%d %d %d %d %d %lld %lld %lld %lld", &parsed_x, &parsed_y, &parsed_locked, &parsed_mode, &parsed_periodic, &parsed_width, &parsed_height, &parsed_zoom, &parsed_contribution_width);
 
 	if (count < 3)
 	{
@@ -1587,6 +1763,10 @@ bool read_settings(Settings &settings)
 	settings.locked = parsed_locked != 0;
 	settings.mode = (count >= 4 && parsed_mode == 1) ? CaptureMode::RawSocket : CaptureMode::Npcap;
 	settings.include_periodic_damage = count < 5 || parsed_periodic != 0;
+	settings.width = static_cast<int>(std::clamp(parsed_width, 1LL, static_cast<long long>(std::numeric_limits<int>::max())));
+	settings.height = static_cast<int>(std::clamp(parsed_height, 1LL, static_cast<long long>(std::numeric_limits<int>::max())));
+	settings.zoom = static_cast<int>(std::clamp(parsed_zoom, static_cast<long long>(MIN_ZOOM), static_cast<long long>(MAX_ZOOM)));
+	settings.contribution_width = static_cast<int>(std::clamp(parsed_contribution_width, static_cast<long long>(BAR_W), static_cast<long long>(std::numeric_limits<int>::max())));
 	return true;
 }
 
@@ -1609,8 +1789,8 @@ void write_settings(const Settings &settings)
 		return;
 	}
 
-	char buffer[64];
-	const int length = std::snprintf(buffer, sizeof(buffer), "%d %d %d %d %d", settings.x, settings.y, settings.locked ? 1 : 0, settings.mode == CaptureMode::RawSocket ? 1 : 0, settings.include_periodic_damage ? 1 : 0);
+	char buffer[128];
+	const int length = std::snprintf(buffer, sizeof(buffer), "%d %d %d %d %d %d %d %d %d", settings.x, settings.y, settings.locked ? 1 : 0, settings.mode == CaptureMode::RawSocket ? 1 : 0, settings.include_periodic_damage ? 1 : 0, settings.width, settings.height, settings.zoom, settings.contribution_width);
 	DWORD written = 0;
 	WriteFile(file, buffer, static_cast<DWORD>(length), &written, nullptr);
 	CloseHandle(file);
@@ -1637,13 +1817,44 @@ POINT load_window_position()
 	return pos;
 }
 
-void save_window_position(POINT pos)
+SIZE load_window_size()
 {
 	std::lock_guard lock(settings_mutex);
 	Settings settings;
 	read_settings(settings);
-	settings.x = pos.x;
-	settings.y = pos.y;
+
+	return SIZE{settings.width, settings.height};
+}
+
+int load_zoom()
+{
+	std::lock_guard lock(settings_mutex);
+	Settings settings;
+	read_settings(settings);
+
+	return settings.zoom;
+}
+
+int load_contribution_width()
+{
+	std::lock_guard lock(settings_mutex);
+	Settings settings;
+	read_settings(settings);
+
+	return settings.contribution_width;
+}
+
+void save_window_geometry(const RECT &rect, int zoom, int contribution_width)
+{
+	std::lock_guard lock(settings_mutex);
+	Settings settings;
+	read_settings(settings);
+	settings.x = rect.left;
+	settings.y = rect.top;
+	settings.width = rect.right - rect.left;
+	settings.height = rect.bottom - rect.top;
+	settings.zoom = zoom;
+	settings.contribution_width = contribution_width;
 	write_settings(settings);
 }
 
@@ -1819,10 +2030,11 @@ struct OverlayAnimation
 	};
 
 	std::map<Bitmap *, IconGlint> icon_glints;
+	std::vector<std::uint8_t> button_pixels;
 	std::map<CasterKey, Row> rows;
 	NumericAtlas numbers;
 	std::wstring measured_message;
-	int message_content_height = 0;
+	int message_width = 0;
 	int message_height = 0;
 	AnimatedValue hp;
 	AnimatedValue elapsed;
@@ -1966,21 +2178,30 @@ void draw_liquid(Graphics &g, Bitmap *liquid, Bitmap *muted_liquid, const RectF 
 	}
 
 	const int frame = static_cast<int>(std::fmod(now * 20.0, LIQUID_FRAMES));
-	const float offset = bar.Width - static_cast<float>(std::fmod(now * LIQUID_SCROLL_PX_PER_SECOND, bar.Width));
+	const float tile_width = static_cast<float>(liquid->GetWidth() / 2);
+	const float offset = tile_width - static_cast<float>(std::fmod(now * LIQUID_SCROLL_PX_PER_SECOND, tile_width));
 	GraphicsPath shape;
 	rounded_rect(shape, bar, CORNER_RADIUS);
 	const GraphicsState saved = g.Save();
 	g.SetClip(&shape);
+	const auto draw_tiles = [&](Bitmap *image) {
+		for (float x = 0.0f; x < bar.Width; x += tile_width)
+		{
+			const float width = std::min(tile_width, bar.Width - x);
+			const RectF tile(bar.X + x, bar.Y, width, bar.Height);
+			g.DrawImage(image, tile, offset, static_cast<float>(frame * HP_BAR_H), width, bar.Height, UnitPixel);
+		}
+	};
 
 	if (fraction < 1.0f)
 	{
-		g.DrawImage(muted_liquid, bar, offset, static_cast<float>(frame * HP_BAR_H), bar.Width, bar.Height, UnitPixel);
+		draw_tiles(muted_liquid);
 	}
 
 	if (fraction > 0.0f)
 	{
 		g.SetClip(RectF(bar.X, bar.Y, bar.Width * fraction, bar.Height), CombineModeIntersect);
-		g.DrawImage(liquid, bar, offset, static_cast<float>(frame * HP_BAR_H), bar.Width, bar.Height, UnitPixel);
+		draw_tiles(liquid);
 	}
 
 	g.Restore(saved);
@@ -2048,7 +2269,7 @@ void draw_icon_glint(Graphics &g, Bitmap *icon, int x, int y, int size, double p
 	g.DrawImage(cache.image.get(), x, y, size, size);
 }
 
-void cache_row_identity(OverlayAnimation::Row &row, const CasterKey &caster, int rank, const CombatSummary &summary, const FontFamily *family, Bitmap *const *icons, Bitmap *const *rank_icons)
+void cache_row_identity(OverlayAnimation::Row &row, const CasterKey &caster, int rank, const CombatSummary &summary, const FontFamily *family, Bitmap *const *icons, Bitmap *const *rank_icons, const Layout &layout, int density)
 {
 	const auto &stat = summary.casters.at(caster);
 	const auto named = summary.caster_names.find(caster);
@@ -2056,13 +2277,15 @@ void cache_row_identity(OverlayAnimation::Row &row, const CasterKey &caster, int
 	const auto equipped = summary.caster_weapons.find(caster);
 	const WeaponPair weapons = equipped != summary.caster_weapons.end() ? equipped->second : WeaponPair{};
 	const OverlayAnimation::Identity identity{rank, name, stat.stale, weapons.first, weapons.second};
+	const int image_width = physical_extent(layout.bar_x(), density * 100);
+	const int image_height = ROW_HEIGHT * density;
 
-	if (row.image && row.identity == identity)
+	if (row.image && row.identity == identity && row.image->GetWidth() == static_cast<UINT>(image_width) && row.image->GetHeight() == static_cast<UINT>(image_height))
 	{
 		return;
 	}
 
-	auto image = std::make_unique<Bitmap>(BAR_X, ROW_HEIGHT, PixelFormat32bppPARGB);
+	auto image = std::make_unique<Bitmap>(image_width, image_height, PixelFormat32bppPARGB);
 
 	if (image->GetLastStatus() != Ok)
 	{
@@ -2072,6 +2295,7 @@ void cache_row_identity(OverlayAnimation::Row &row, const CasterKey &caster, int
 	{
 		Graphics g(image.get());
 		g.Clear(Color(0, 0, 0, 0));
+		g.ScaleTransform(static_cast<float>(density), static_cast<float>(density));
 		g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
 		StringFormat format(StringFormatFlagsNoWrap | StringFormatFlagsNoClip);
 		format.SetLineAlignment(StringAlignmentCenter);
@@ -2082,7 +2306,9 @@ void cache_row_identity(OverlayAnimation::Row &row, const CasterKey &caster, int
 			draw_icon(g, rank_icons[rank - 1], RANK_X + (RANK_W - RANK_ICON_SIZE) / 2, (ROW_HEIGHT - RANK_ICON_SIZE) / 2, RANK_ICON_SIZE);
 		} else
 		{
-			draw_text_label(g, std::to_wstring(rank).c_str(), family, TEXT_SIZE, WHITE_TEXT, RectF(RANK_X, center_nudge(TEXT_SIZE), RANK_W, ROW_HEIGHT), &format);
+			const auto rank_text = std::to_wstring(rank);
+			const float size = fit_bold_text(g, rank_text.c_str(), family, RANK_W);
+			draw_text_label(g, rank_text.c_str(), family, size, WHITE_TEXT, RectF(RANK_X, center_nudge(size), RANK_W, ROW_HEIGHT), &format);
 		}
 
 		const Color role = role_color(role_for(weapons));
@@ -2101,8 +2327,8 @@ void cache_row_identity(OverlayAnimation::Row &row, const CasterKey &caster, int
 		format.SetFormatFlags(StringFormatFlagsNoWrap);
 		format.SetAlignment(StringAlignmentNear);
 		format.SetTrimming(StringTrimmingEllipsisCharacter);
-		const RectF layout(NAME_X + 2 * WEAPON_ICON + WEAPON_GAP + ICON_NAME_GAP, center_nudge(TEXT_SIZE), NAME_W - 2 * WEAPON_ICON - WEAPON_GAP - ICON_NAME_GAP, ROW_HEIGHT);
-		draw_text_label(g, name.c_str(), family, TEXT_SIZE, stat.stale ? STALE_GRAY : Color(255, 232, 236, 242), layout, &format);
+		const RectF name_layout(NAME_X + NAME_ICON_W, center_nudge(TEXT_SIZE), static_cast<float>(layout.name_width() - NAME_ICON_W), ROW_HEIGHT);
+		draw_text_label(g, name.c_str(), family, TEXT_SIZE, stat.stale ? STALE_GRAY : Color(255, 232, 236, 242), name_layout, &format);
 	}
 
 	row.identity = identity;
@@ -2350,14 +2576,14 @@ void Overlay::run()
 		animation = std::make_unique<OverlayAnimation>();
 		std::unique_ptr<Bitmap> decoded_liquid(load_bitmap(load_resource(IDR_HP_LIQUID), animation->liquid_stream));
 
-		if (!decoded_liquid || decoded_liquid->GetWidth() != HP_BAR_RIGHT - MARGIN || decoded_liquid->GetHeight() != HP_BAR_H * LIQUID_FRAMES)
+		if (!decoded_liquid || decoded_liquid->GetWidth() != HP_TEXTURE_W || decoded_liquid->GetHeight() != HP_BAR_H * LIQUID_FRAMES)
 		{
 			throw std::runtime_error("Embedded HP animation decode failed");
 		}
 
 		// Match the compositing surface once, rather than converting PNG pixels per frame.
 		// Two adjacent tiles let a scrolling crop cross the seam in one draw call.
-		animation->liquid = std::make_unique<Bitmap>(2 * (HP_BAR_RIGHT - MARGIN), HP_BAR_H * LIQUID_FRAMES, PixelFormat32bppPARGB);
+		animation->liquid = std::make_unique<Bitmap>(2 * HP_TEXTURE_W, HP_BAR_H * LIQUID_FRAMES, PixelFormat32bppPARGB);
 		{
 			Graphics cache(animation->liquid.get());
 			// Keep the caustic ridges crimson instead of pale, foam-like highlights.
@@ -2405,7 +2631,7 @@ void Overlay::run()
 
 			ImageAttributes grade;
 			grade.SetColorMatrix(&caustics);
-			const Rect atlas(0, 0, HP_BAR_RIGHT - MARGIN, HP_BAR_H * LIQUID_FRAMES);
+			const Rect atlas(0, 0, HP_TEXTURE_W, HP_BAR_H * LIQUID_FRAMES);
 
 			for (int tile = 0; tile < 2; ++tile)
 			{
@@ -2419,7 +2645,7 @@ void Overlay::run()
 		}
 
 		// Neutral, translucent caustics keep removed HP visually distinct from blood.
-		animation->muted_liquid = std::make_unique<Bitmap>(2 * (HP_BAR_RIGHT - MARGIN), HP_BAR_H * LIQUID_FRAMES, PixelFormat32bppPARGB);
+		animation->muted_liquid = std::make_unique<Bitmap>(2 * HP_TEXTURE_W, HP_BAR_H * LIQUID_FRAMES, PixelFormat32bppPARGB);
 		{
 			Graphics cache(animation->muted_liquid.get());
 			cache.Clear(Color(0, 0, 0, 0));
@@ -2430,7 +2656,7 @@ void Overlay::run()
 			muted.m[4][4] = 1.0f;
 			ImageAttributes grade;
 			grade.SetColorMatrix(&muted);
-			const Rect atlas(0, 0, HP_BAR_RIGHT - MARGIN, HP_BAR_H * LIQUID_FRAMES);
+			const Rect atlas(0, 0, HP_TEXTURE_W, HP_BAR_H * LIQUID_FRAMES);
 
 			for (int tile = 0; tile < 2; ++tile)
 			{
@@ -2452,7 +2678,7 @@ void Overlay::run()
 		wc.cbSize = sizeof(wc);
 		wc.lpfnWndProc = wndproc;
 		wc.hInstance = instance;
-		wc.lpszClassName = CLASS_NAME;
+		wc.lpszClassName = OVERLAY_WINDOW_CLASS;
 		wc.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(IDI_APPICON));
 		wc.hIconSm = LoadIconW(instance, MAKEINTRESOURCEW(IDI_APPICON));
 		wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)); // IDC_ARROW
@@ -2463,27 +2689,53 @@ void Overlay::run()
 		}
 
 		const POINT pos = load_window_position();
+		{
+			const HDC screen = GetDC(nullptr);
+			Status status;
+			{
+				Graphics measure(screen);
+				Font font(font_family, TEXT_SIZE, TEXT_STYLE, UnitPixel);
+				RectF bounds;
+				status = measure.MeasureString(L"ШШ…", -1, &font, PointF{}, &bounds);
+				minimum_logical_width = FIXED_ROW_W + static_cast<int>(std::ceil(bounds.Width));
+				minimum_message_height = static_cast<int>(std::ceil(2.0f * font.GetHeight(&measure) + 2.0f * MESSAGE_INSET));
+			}
+			ReleaseDC(nullptr, screen);
+
+			if (status != Ok)
+			{
+				throw std::runtime_error("Minimum window size measurement failed");
+			}
+		}
+
+		zoom_percent = load_zoom();
+		preferred_contribution_width = load_contribution_width();
+		minimum_width = physical_extent(minimum_logical_width, zoom_percent);
+		minimum_height = physical_extent(HEADER_HEIGHT + minimum_message_height + ROW_HEIGHT + LIST_BOTTOM_PADDING, zoom_percent);
+		const SIZE saved_size = load_window_size();
+		const int width = std::max(minimum_width, static_cast<int>(saved_size.cx));
+		const int height = std::max(minimum_height, static_cast<int>(saved_size.cy));
 		pinned = load_locked();
 		mode.store(load_mode(), std::memory_order_relaxed);
 		include_periodic_damage = load_periodic_damage();
-		window = CreateWindowExW(WINDOW_EX_STYLE, CLASS_NAME, L"", WINDOW_STYLE, pos.x, pos.y, WIDTH, HEADER_HEIGHT, nullptr, nullptr, instance, this);
+		window = CreateWindowExW(WINDOW_EX_STYLE, OVERLAY_WINDOW_CLASS, L"", WINDOW_STYLE, pos.x, pos.y, width, height, nullptr, nullptr, instance, this);
 
 		if (!window)
 		{
-			UnregisterClassW(CLASS_NAME, instance);
+			UnregisterClassW(OVERLAY_WINDOW_CLASS, instance);
 			throw std::runtime_error("Window creation failed");
 		}
 
-		const SIZE button_size = button_row_size();
-		button_window = CreateWindowExW(WINDOW_EX_STYLE, CLASS_NAME, L"", WINDOW_STYLE, pos.x, pos.y, button_size.cx, button_size.cy, window.load(), nullptr, instance, this);
+		const SIZE button_size{width, physical_extent(BUTTON_ROW_TOP + BUTTON, zoom_percent)};
+		button_window = CreateWindowExW(WINDOW_EX_STYLE, OVERLAY_WINDOW_CLASS, L"", WINDOW_STYLE, pos.x, pos.y, button_size.cx, button_size.cy, window.load(), nullptr, instance, this);
 
 		if (!button_window)
 		{
 			throw std::runtime_error("Button window creation failed");
 		}
 
-		const RECT cycle = cycle_rect();
-		cycle_window = CreateWindowExW(WINDOW_EX_STYLE, CLASS_NAME, L"", WINDOW_STYLE, pos.x + cycle.left, pos.y + cycle.top, CYCLE_BUTTON, CYCLE_BUTTON, window.load(), nullptr, instance, this);
+		const RECT cycle = physical_rect(cycle_rect(), zoom_percent);
+		cycle_window = CreateWindowExW(WINDOW_EX_STYLE, OVERLAY_WINDOW_CLASS, L"", WINDOW_STYLE, pos.x + cycle.left, pos.y + cycle.top, cycle.right - cycle.left, cycle.bottom - cycle.top, window.load(), nullptr, instance, this);
 
 		if (!cycle_window)
 		{
@@ -2510,7 +2762,7 @@ void Overlay::run()
 			DestroyWindow(hwnd);
 		}
 
-		UnregisterClassW(CLASS_NAME, GetModuleHandleW(nullptr));
+		UnregisterClassW(OVERLAY_WINDOW_CLASS, GetModuleHandleW(nullptr));
 		GdiplusShutdown(gdiplus_token);
 		stop_requested.store(true, std::memory_order_relaxed);
 		throw;
@@ -2523,20 +2775,20 @@ void Overlay::run()
 		DestroyWindow(hwnd);
 	}
 
-	UnregisterClassW(CLASS_NAME, GetModuleHandleW(nullptr));
+	UnregisterClassW(OVERLAY_WINDOW_CLASS, GetModuleHandleW(nullptr));
 	GdiplusShutdown(gdiplus_token);
 	stop_requested.store(true, std::memory_order_relaxed);
 }
 
-bool Overlay::prepare_render_target(int height)
+bool Overlay::prepare_render_target(int width, int height)
 {
-	if (frame && dib_width == WIDTH && dib_height == height)
+	if (frame && dib_width == width && dib_height == height)
 	{
 		return true;
 	}
 
 	// Keep the last usable surface until every replacement resource is ready.
-	std::unique_ptr<Bitmap> next_frame(new Bitmap(WIDTH, height, PixelFormat32bppPARGB));
+	std::unique_ptr<Bitmap> next_frame(new Bitmap(width, height, PixelFormat32bppPARGB));
 
 	if (!next_frame || next_frame->GetLastStatus() != Ok)
 	{
@@ -2545,7 +2797,7 @@ bool Overlay::prepare_render_target(int height)
 
 	BITMAPINFO bi{};
 	bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-	bi.bmiHeader.biWidth = WIDTH;
+	bi.bmiHeader.biWidth = width;
 	bi.bmiHeader.biHeight = -height;
 	bi.bmiHeader.biPlanes = 1;
 	bi.bmiHeader.biBitCount = 32;
@@ -2585,7 +2837,7 @@ bool Overlay::prepare_render_target(int height)
 	dib_dc = next_dc;
 	dib_old = next_old;
 	dib_bits = next_bits;
-	dib_width = WIDTH;
+	dib_width = width;
 	dib_height = height;
 
 	return true;
@@ -2676,6 +2928,13 @@ bool Overlay::copy_screenshot()
 
 void Overlay::render() noexcept
 {
+	// Layered-window presentation and size corrections can synchronously send WM_SIZE.
+	if (rendering)
+	{
+		return;
+	}
+
+	rendering = true;
 	// Exceptions must not cross the Windows callback boundary. The timer retries
 	// rendering without interrupting capture or discarding the last presented frame.
 	try
@@ -2688,6 +2947,241 @@ void Overlay::render() noexcept
 	{
 		OutputDebugStringA("Overlay rendering failed");
 	}
+
+	rendering = false;
+}
+
+void Overlay::update_zoom(int pointer_x)
+{
+	const int span = zoom_drag_track.right - zoom_drag_track.left;
+
+	if (!zoom_dragging || span <= 0)
+	{
+		return;
+	}
+
+	const auto offset = std::clamp(static_cast<long long>(pointer_x) - zoom_drag_track.left, 0LL, static_cast<long long>(span));
+	const int percent = MIN_ZOOM + static_cast<int>((offset * (MAX_ZOOM - MIN_ZOOM) + span / 2) / span);
+
+	if (percent != pending_zoom_percent)
+	{
+		pending_zoom_percent = percent;
+		render();
+	}
+}
+
+void Overlay::finish_zoom_drag(bool apply)
+{
+	if (!zoom_dragging)
+	{
+		return;
+	}
+
+	zoom_dragging = false;
+
+	if (apply)
+	{
+		zoom_percent = pending_zoom_percent;
+	}
+
+	if (GetCapture() == window.load())
+	{
+		ReleaseCapture();
+	}
+
+	render();
+	RECT rect{};
+
+	if (GetWindowRect(window.load(), &rect))
+	{
+		save_window_geometry(rect, zoom_percent, preferred_contribution_width);
+	}
+}
+
+void Overlay::update_splitter(int pointer_x)
+{
+	if (!splitter_dragging)
+	{
+		return;
+	}
+
+	RECT client{};
+	GetClientRect(window.load(), &client);
+	const int width = std::max(minimum_logical_width, logical_extent(client.right, zoom_percent));
+	const POINT point = logical_point(POINT{pointer_x, 0}, zoom_percent);
+	const auto boundary = static_cast<long long>(point.x) - splitter_grab_offset;
+	const auto requested = Layout{width}.dps_x() - COLUMN_GAP - boundary;
+	const int maximum = BAR_W + (width - minimum_logical_width);
+	const int next = static_cast<int>(std::clamp(requested, static_cast<long long>(BAR_W), static_cast<long long>(maximum)));
+
+	if (next != preferred_contribution_width)
+	{
+		preferred_contribution_width = next;
+		render();
+	}
+}
+
+void Overlay::finish_splitter_drag()
+{
+	if (!splitter_dragging)
+	{
+		return;
+	}
+
+	splitter_dragging = false;
+
+	if (GetCapture() == window.load())
+	{
+		ReleaseCapture();
+	}
+
+	RECT rect{};
+
+	if (GetWindowRect(window.load(), &rect))
+	{
+		save_window_geometry(rect, zoom_percent, preferred_contribution_width);
+	}
+}
+
+void Overlay::update_window_drag(POINT screen_point) noexcept
+{
+	if (!window_dragging)
+	{
+		return;
+	}
+
+	try
+	{
+		const auto dx = static_cast<long long>(screen_point.x) - window_drag_origin.x;
+		const auto dy = static_cast<long long>(screen_point.y) - window_drag_origin.y;
+		const bool from_left = resize_edge == HTLEFT || resize_edge == HTTOPLEFT || resize_edge == HTBOTTOMLEFT;
+		const bool from_right = resize_edge == HTRIGHT || resize_edge == HTTOPRIGHT || resize_edge == HTBOTTOMRIGHT;
+		const bool from_top = resize_edge == HTTOP || resize_edge == HTTOPLEFT || resize_edge == HTTOPRIGHT;
+		const bool from_bottom = resize_edge == HTBOTTOM || resize_edge == HTBOTTOMLEFT || resize_edge == HTBOTTOMRIGHT;
+		auto left = static_cast<long long>(window_drag_rect.left);
+		auto top = static_cast<long long>(window_drag_rect.top);
+		const auto right = static_cast<long long>(window_drag_rect.right) + (from_right ? dx : 0);
+		const auto bottom = static_cast<long long>(window_drag_rect.bottom) + (from_bottom ? dy : 0);
+		UINT flags = SWP_NOZORDER | SWP_NOACTIVATE;
+		int width = 0;
+		int height = 0;
+
+		if (resize_edge == HTNOWHERE)
+		{
+			left += dx;
+			top += dy;
+			flags |= SWP_NOSIZE;
+		} else
+		{
+			left += from_left ? dx : 0;
+			top += from_top ? dy : 0;
+			const auto maximum = static_cast<long long>(std::numeric_limits<int>::max());
+			minimum_width = physical_extent(minimum_logical_width, zoom_percent);
+			width = static_cast<int>(std::clamp(right - left, static_cast<long long>(minimum_width), maximum));
+
+			if (from_left)
+			{
+				left = right - width;
+			}
+
+			const int message_height = measure_message_height(animation->measured_message, logical_extent(width, zoom_percent));
+			minimum_height = physical_extent(HEADER_HEIGHT + std::max(minimum_message_height, message_height) + ROW_HEIGHT + LIST_BOTTOM_PADDING, zoom_percent);
+			height = static_cast<int>(std::clamp(bottom - top, static_cast<long long>(minimum_height), maximum));
+
+			if (from_top)
+			{
+				top = bottom - height;
+			}
+		}
+
+		const auto coordinate = [](long long value) {
+			return static_cast<int>(std::clamp(value, static_cast<long long>(std::numeric_limits<int>::min()), static_cast<long long>(std::numeric_limits<int>::max())));
+		};
+		// Keep off-screen coordinates and large dimensions out of native frame validation.
+		SetWindowPos(window.load(), nullptr, coordinate(left), coordinate(top), width, height, flags);
+	} catch (const std::exception &error)
+	{
+		OutputDebugStringA(error.what());
+	} catch (...)
+	{
+		OutputDebugStringA("Overlay drag failed");
+	}
+}
+
+void Overlay::finish_window_drag()
+{
+	if (!window_dragging)
+	{
+		return;
+	}
+
+	window_dragging = false;
+	resize_edge = HTNOWHERE;
+
+	if (GetCapture() == window.load())
+	{
+		ReleaseCapture();
+	}
+
+	RECT rect{};
+
+	if (GetWindowRect(window.load(), &rect))
+	{
+		save_window_geometry(rect, zoom_percent, preferred_contribution_width);
+	}
+}
+
+int Overlay::measure_message_height(const std::wstring &message, int width)
+{
+	auto &visual = *animation;
+
+	if (message == visual.measured_message && width == visual.message_width)
+	{
+		return visual.message_height;
+	}
+
+	int height = 0;
+
+	if (!message.empty())
+	{
+		const HDC screen = GetDC(nullptr);
+		Status status;
+		{
+			Graphics measure(screen);
+			Font font(font_family, TEXT_SIZE, TEXT_STYLE, UnitPixel);
+			StringFormat format;
+			// Even one character per line fits; measurement has no fixed height ceiling.
+			const float measure_height = 2.0f * static_cast<float>(message.size() + 1) * font.GetHeight(&measure);
+			const RectF text_layout(0.0f, 0.0f, static_cast<float>(width - 2 * MARGIN), measure_height);
+			RectF bounds;
+			status = measure.MeasureString(message.c_str(), -1, &font, text_layout, &format, &bounds);
+			const double text_height = std::ceil(bounds.Height + 2 * MESSAGE_INSET);
+			const int max_text_height = std::numeric_limits<int>::max() - HEADER_HEIGHT - ROW_HEIGHT - LIST_BOTTOM_PADDING;
+
+			if (status == Ok && (!std::isfinite(text_height) || text_height > max_text_height))
+			{
+				status = ValueOverflow;
+			}
+
+			if (status == Ok)
+			{
+				height = std::max(ROW_HEIGHT, static_cast<int>(text_height));
+			}
+		}
+		ReleaseDC(nullptr, screen);
+
+		if (status != Ok)
+		{
+			throw std::runtime_error("Message measurement failed");
+		}
+	}
+
+	// Transient measurement failures never replace a usable cache entry.
+	visual.measured_message = message;
+	visual.message_width = width;
+	visual.message_height = height;
+
+	return height;
 }
 
 void Overlay::render_frame()
@@ -2698,6 +3192,15 @@ void Overlay::render_frame()
 	{
 		return;
 	}
+
+	RECT client{};
+	GetClientRect(hwnd, &client);
+	const float scale = zoom_percent / 100.0f;
+	minimum_width = physical_extent(minimum_logical_width, zoom_percent);
+	const int pixel_width = std::max(minimum_width, static_cast<int>(client.right));
+	const int width = logical_extent(pixel_width, zoom_percent);
+	const int available_contribution_width = BAR_W + (width - minimum_logical_width);
+	const Layout layout{width, std::clamp(preferred_contribution_width, BAR_W, available_contribution_width)};
 
 	CombatSummary summary;
 	std::string error;
@@ -2754,14 +3257,13 @@ void Overlay::render_frame()
 	const bool show_cycle = summary.started && summary.target_count >= 2;
 	const float hp_bar_y = static_cast<float>(HP_BAR_Y_WITH_DEATH);
 	const int header_height = static_cast<int>(hp_bar_y) + HP_BAR_H + 4;
-	const RectF hp_bar(MARGIN, hp_bar_y, HP_BAR_RIGHT - MARGIN, HP_BAR_H);
+	const RectF hp_bar(MARGIN, hp_bar_y, static_cast<float>(layout.hp_right() - MARGIN), HP_BAR_H);
 
 	// While idle, put the error directly below the buttons.
 	const int content_top = summary.started ? header_height : NAME_Y;
-	const int content_height = MAX_HEIGHT - content_top;
-	const int available_rows = std::min(MAX_PLAYERS, content_height / ROW_HEIGHT);
 	// Capture errors replace the list. The name hint accompanies the ID rows.
-	const int candidates = error.empty() ? std::min(static_cast<int>(order.size()), available_rows) : 0;
+	// Use the roster for warnings so resizing cannot toggle the warning and row count in a loop.
+	const int candidates = error.empty() ? static_cast<int>(order.size()) : 0;
 	const bool names_missing = candidates > 0 && std::none_of(order.begin(), order.begin() + candidates, [&](const CasterKey &caster) {
 		return summary.caster_names.contains(caster);
 	});
@@ -2771,41 +3273,13 @@ void Overlay::render_frame()
 	const std::wstring message = overlay_message(body, include_periodic_damage && candidates >= 2, mode.load(std::memory_order_relaxed), recording, candidates > 12);
 
 	auto &visual = *animation;
-	int message_height = visual.message_height;
+	const int message_height = measure_message_height(message, width);
 
-	// Measuring unchanged warnings needs a screen DC and GDI+ text layout every frame.
-	if (message != visual.measured_message || content_height != visual.message_content_height)
-	{
-		message_height = 0;
-		bool measured = true;
-
-		if (!message.empty())
-		{
-			const HDC screen = GetDC(nullptr);
-			{
-				Graphics measure(screen);
-				Font font(font_family, TEXT_SIZE, TEXT_STYLE, UnitPixel);
-				StringFormat fmt; // default: word wrap
-				RectF layout(0.0f, 0.0f, static_cast<float>(WIDTH - 2 * MARGIN), 10000.0f);
-				RectF bounds;
-				measured = measure.MeasureString(message.c_str(), -1, &font, layout, &fmt, &bounds) == Ok;
-				const int text_height = static_cast<int>(std::ceil(bounds.Height + 2 * MESSAGE_INSET));
-				message_height = std::clamp(text_height, ROW_HEIGHT, content_height);
-			}
-			ReleaseDC(nullptr, screen);
-		}
-
-		// A transient GDI+ failure must be retried rather than retained in the cache.
-		if (measured)
-		{
-			visual.measured_message = message;
-			visual.message_content_height = content_height;
-			visual.message_height = message_height;
-		}
-	}
-
-	const int players = std::min(candidates, (content_height - message_height) / ROW_HEIGHT);
-	const int height = content_top + message_height + players * ROW_HEIGHT;
+	minimum_height = physical_extent(HEADER_HEIGHT + std::max(minimum_message_height, message_height) + ROW_HEIGHT + LIST_BOTTOM_PADDING, zoom_percent);
+	const int pixel_height = std::max(minimum_height, static_cast<int>(client.bottom));
+	const int height = logical_extent(pixel_height, zoom_percent);
+	const int players = std::min(candidates, (height - content_top - message_height - LIST_BOTTOM_PADDING) / ROW_HEIGHT);
+	splitter_rect = RECT{layout.bar_x() - COLUMN_GAP, std::max(HEADER_HEIGHT, content_top + message_height), layout.bar_x(), height - LIST_BOTTOM_PADDING};
 
 	// Resolve each death to its visible list rank and place its mark at the
 	// target's HP fraction at that death. Ranks beyond the visible list are skipped.
@@ -2879,6 +3353,10 @@ void Overlay::render_frame()
 	bool transitioning = visual.damage.active(now) || visual.healing.active(now) || visual.hp.active(now) || visual.elapsed.active(now) || visual.reset_countdown.active(now);
 	bool moving = false;
 
+	// Raster text caches must have enough pixels for the selected zoom.
+	const int density = (zoom_percent + 99) / 100;
+	visual.numbers.setDensity(density);
+
 	for (int rank = 0; rank < players; ++rank)
 	{
 		const CasterKey &key = order[rank];
@@ -2892,7 +3370,7 @@ void Overlay::render_frame()
 		update_dps_trend(row, stat.dps, now, stat.stale || stat.stopped);
 		transitioning = transitioning || row.position.active(now) || row.damage.active(now) || row.healing.active(now) || row.dps.active(now) || row.damage_share.active(now) || row.dps_trend.active(now);
 		moving = moving || row.position.active(now);
-		cache_row_identity(row, key, rank + 1, summary, font_family, weapon_icons, rank_icons);
+		cache_row_identity(row, key, rank + 1, summary, font_family, weapon_icons, rank_icons, layout, density);
 	}
 
 	// Keep only visible identities; target history and hidden rows do not grow a cache.
@@ -2946,30 +3424,37 @@ void Overlay::render_frame()
 	const auto displayed_damage = animated_count(visual.damage, summary.total_damage, now);
 	const auto displayed_healing = animated_count(visual.healing, summary.total_healing, now);
 
-	if (!prepare_render_target(height))
+	if (!prepare_render_target(pixel_width, pixel_height))
 	{
 		return;
 	}
 
-	// Resize the window when the needed client size changed.
-	RECT rect{};
-	GetClientRect(hwnd, &rect);
-
-	if (rect.right - rect.left != WIDTH || rect.bottom - rect.top != height)
+	// Content may raise the minimum, but never shrink a user-selected viewport.
+	if (client.right != pixel_width || client.bottom != pixel_height)
 	{
-		SetWindowPos(hwnd, nullptr, 0, 0, WIDTH, height, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+		RECT rect{};
+		GetWindowRect(hwnd, &rect);
+		const bool from_top = resize_edge == HTTOP || resize_edge == HTTOPLEFT || resize_edge == HTTOPRIGHT;
+		const int top = from_top ? rect.bottom - pixel_height : rect.top;
+		SetWindowPos(hwnd, nullptr, rect.left, top, pixel_width, pixel_height, SWP_NOZORDER | SWP_NOACTIVATE);
+		GetWindowRect(hwnd, &rect);
+		save_window_geometry(rect, zoom_percent, preferred_contribution_width);
 	}
 
 	{
 		Graphics g(frame);
+		g.ScaleTransform(scale, scale);
+		g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
 		g.SetSmoothingMode(SmoothingModeAntiAlias);
 		g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
-		g.Clear(Color(0, 0, 0, 0)); // fully transparent background
+		// Nonzero alpha also makes the rounded corners usable as resize handles.
+		g.Clear(Color(pinned ? 0 : 1, 0, 0, 0));
 
 		// The unlocked panel gives the entire area a nonzero alpha for dragging.
 		if (!pinned)
 		{
-			fill_rounded(g, Color(200, 16, 18, 22), RectF(0.0f, 0.0f, static_cast<float>(WIDTH), static_cast<float>(height)), PANEL_CORNER_RADIUS);
+			fill_rounded(g, PANEL_BACKGROUND, RectF(0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height)), PANEL_CORNER_RADIUS);
+			draw_zoom(g, font_family, width, zoom_dragging ? pending_zoom_percent : zoom_percent);
 		}
 
 		auto draw_label = [&](const wchar_t *text, Color color, const RectF &layout, StringAlignment alignment, float size = TEXT_SIZE) {
@@ -2996,7 +3481,7 @@ void Overlay::render_frame()
 				}
 			}
 
-			draw_target_line(g, target.c_str(), visual.elapsed.value(now), font_family);
+			draw_target_line(g, target.c_str(), visual.elapsed.value(now), font_family, width);
 
 			if (show_cycle)
 			{
@@ -3005,7 +3490,7 @@ void Overlay::render_frame()
 				draw_cycle_icon(g, cycle.left, cycle.top);
 			}
 
-			draw_hp_bar(g, displayed_hp, font_family, hp_bar_y);
+			draw_hp_bar(g, displayed_hp, font_family, hp_bar_y, layout);
 
 			if (summary.has_target_hp && summary.target_max_hp > 0)
 			{
@@ -3020,7 +3505,7 @@ void Overlay::render_frame()
 			}
 
 			// HP digits go on top of everything that crosses the bar.
-			draw_hp_values(g, displayed_hp, font_family, hp_bar_y);
+			draw_hp_values(g, displayed_hp, font_family, hp_bar_y, layout);
 
 			if (summary.target_q_attack)
 			{
@@ -3033,8 +3518,8 @@ void Overlay::render_frame()
 		if (message_height > 0)
 		{
 			StringFormat fmt; // default: word wrap
-			RectF layout(static_cast<float>(MARGIN), static_cast<float>(y) + MESSAGE_INSET, static_cast<float>(WIDTH - 2 * MARGIN), static_cast<float>(message_height) - 2 * MESSAGE_INSET);
-			draw_text_label(g, message.c_str(), font_family, TEXT_SIZE, ERROR_TEXT, layout, &fmt);
+			RectF message_layout(static_cast<float>(MARGIN), static_cast<float>(y) + MESSAGE_INSET, static_cast<float>(width - 2 * MARGIN), static_cast<float>(message_height) - 2 * MESSAGE_INSET);
+			draw_text_label(g, message.c_str(), font_family, TEXT_SIZE, ERROR_TEXT, message_layout, &fmt);
 			y += message_height;
 		}
 
@@ -3058,7 +3543,7 @@ void Overlay::render_frame()
 				return priority(a) < priority(b);
 			});
 			const GraphicsState saved = g.Save();
-			g.SetClip(RectF(0.0f, static_cast<float>(y), WIDTH, static_cast<float>(height - y)));
+			g.SetClip(RectF(0.0f, static_cast<float>(y), static_cast<float>(width), static_cast<float>(height - LIST_BOTTOM_PADDING - y)));
 
 			for (int index : paint_order)
 			{
@@ -3070,18 +3555,18 @@ void Overlay::render_frame()
 
 				if (const auto defense = summary.caster_defenses.find(caster); defense != summary.caster_defenses.end())
 				{
-					draw_defense_glass(g, row_y, defense->second);
+					draw_defense_glass(g, row_y, defense->second, layout);
 				}
 
-				g.DrawImage(row.image.get(), 0, static_cast<int>(row_y), BAR_X, ROW_HEIGHT);
+				g.DrawImage(row.image.get(), 0, static_cast<int>(row_y), layout.bar_x(), ROW_HEIGHT);
 
 				CasterStat displayed = stat;
 				displayed.damage = animated_count(row.damage, stat.damage, now);
 				displayed.healing = animated_count(row.healing, stat.healing, now);
 				const double phase = ambient ? std::fmod(visual.ambient_time + static_cast<double>(caster.entity_id % 17) * 0.31, GLINT_PERIOD_SECONDS) : GLINT_PERIOD_SECONDS;
-				draw_contributions(g, font_family, displayed, displayed_damage, displayed_healing, player_color, row_y, visual.numbers, phase, row.damage_share.value(now));
+				draw_contributions(g, font_family, displayed, displayed_damage, displayed_healing, player_color, row_y, visual.numbers, phase, row.damage_share.value(now), layout);
 				const auto dps_value = animated_count(row.dps, rounded_count(stat.dps), now);
-				visual.numbers.draw(g, compact_value(dps_value) + L"/s", font_family, dps_trend_color(row.dps_trend.value(now)), RectF(DPS_X, row_y, DPS_W, ROW_HEIGHT), StringAlignmentFar);
+				visual.numbers.draw(g, compact_value(dps_value) + L"/s", font_family, dps_trend_color(row.dps_trend.value(now)), RectF(static_cast<float>(layout.dps_x()), row_y, DPS_W, ROW_HEIGHT), StringAlignmentFar);
 
 				if (ambient)
 				{
@@ -3102,13 +3587,50 @@ void Overlay::render_frame()
 			g.Restore(saved);
 		}
 
+		if (candidates > players)
+		{
+			const SolidBrush dots(WHITE_TEXT);
+			const SolidBrush outline(OUTLINE_COLOR);
+			const float center = RANK_X + RANK_W * 0.5f;
+			const float dot_y = static_cast<float>(height) - LIST_BOTTOM_PADDING * 0.5f;
+			// Keep a visible white core at low zoom instead of outlining over it.
+			const float size = std::max(4.0f, 3.0f / scale);
+
+			for (int dot = -1; dot <= 1; ++dot)
+			{
+				const float x = center + dot * 8.0f - size * 0.5f;
+				const float top = dot_y - size * 0.5f;
+				g.FillEllipse(&outline, x - 1.0f, top - 1.0f, size + 2.0f, size + 2.0f);
+				g.FillEllipse(&dots, x, top, size, size);
+			}
+		}
+
+		if (!pinned)
+		{
+			bool visible = splitter_dragging;
+			POINT pointer{};
+
+			// Poll with the frame so leaving the client or covering the window cannot leave a stale highlight.
+			if (!visible && GetCursorPos(&pointer) && WindowFromPoint(pointer) == hwnd && ScreenToClient(hwnd, &pointer))
+			{
+				visible = splitter_hit_test(splitter_rect, logical_point(pointer, zoom_percent));
+			}
+
+			if (visible)
+			{
+				const SolidBrush divider(SPLITTER_COLOR);
+				const int left = splitter_rect.left + (COLUMN_GAP - SPLITTER_WIDTH) / 2;
+				g.FillRectangle(&divider, Rect(left, splitter_rect.top, SPLITTER_WIDTH, splitter_rect.bottom - splitter_rect.top));
+			}
+		}
+
 		// Screenshot/reset/countdown on the left; capture mode, lock and close on the right.
 		const RECT screenshot = screenshot_rect();
 		const RECT reset = reset_rect();
-		const RECT pin = pin_rect();
-		const RECT mode_btn = mode_rect();
-		const RECT dot = dot_rect();
-		const RECT close = close_rect();
+		const RECT pin = pin_rect(width);
+		const RECT mode_btn = mode_rect(width);
+		const RECT dot = dot_rect(width);
+		const RECT close = close_rect(width);
 		const int rx = static_cast<int>(reset.left);
 		const int ry = static_cast<int>(reset.top);
 		const int sx = static_cast<int>(screenshot.left);
@@ -3135,7 +3657,8 @@ void Overlay::render_frame()
 		if (summary.reset_countdown > 0)
 		{
 			const float countdown_x = static_cast<float>(reset.right + BUTTON_GAP);
-			const RectF countdown_layout(countdown_x, BUTTON_ROW_TOP + center_nudge(TEXT_SIZE), static_cast<float>(dot.left - BUTTON_GAP) - countdown_x, BUTTON);
+			const int countdown_right = pinned ? dot.left : zoom_rect(width).left;
+			const RectF countdown_layout(countdown_x, BUTTON_ROW_TOP + center_nudge(TEXT_SIZE), static_cast<float>(countdown_right - BUTTON_GAP) - countdown_x, BUTTON);
 			draw_label(std::to_wstring(animated_count(visual.reset_countdown, summary.reset_countdown, now)).c_str(), Color(255, 236, 158, 74), countdown_layout, StringAlignmentNear);
 		}
 
@@ -3147,8 +3670,8 @@ void Overlay::render_frame()
 		if (q_ripple)
 		{
 			// Only the current and previous beat can overlap at this cadence.
-			draw_q_ripple(g, hp_bar, height, now - visual.q_previous);
-			draw_q_ripple(g, hp_bar, height, now - visual.q_started);
+			draw_q_ripple(g, hp_bar, width, height, now - visual.q_previous);
+			draw_q_ripple(g, hp_bar, width, height, now - visual.q_started);
 		}
 	}
 
@@ -3190,22 +3713,25 @@ void Overlay::render_frame()
 	{
 		// Only buttons belong in the interactive popup. Keep the countdown on
 		// the click-through main layer even though the popup now spans both edges.
-		constexpr std::size_t header_bytes = static_cast<std::size_t>(WIDTH) * (BUTTON_ROW_TOP + BUTTON) * 4;
-		std::array<std::uint8_t, header_bytes> header{};
+		const int header_height_pixels = physical_extent(BUTTON_ROW_TOP + BUTTON, zoom_percent);
+		const std::size_t header_bytes = row_bytes * header_height_pixels;
+		auto &header = visual.button_pixels;
+		header.resize(header_bytes);
 		std::memcpy(header.data(), dst, header.size());
 		std::memset(dst, 0, header.size());
-		const std::array buttons{screenshot_rect(), reset_rect(), dot_rect(), mode_rect(), pin_rect(), close_rect()};
+		const std::array buttons{screenshot_rect(), reset_rect(), dot_rect(width), mode_rect(width), pin_rect(width), close_rect(width)};
 
-		for (const RECT &button : buttons)
+		for (const RECT &logical_button : buttons)
 		{
+			const RECT button = physical_rect(logical_button, zoom_percent);
 			for (int row = button.top; row < button.bottom; ++row)
 			{
 				const auto offset = static_cast<std::size_t>(row) * row_bytes + static_cast<std::size_t>(button.left) * 4;
-				std::memcpy(dst + offset, header.data() + offset, static_cast<std::size_t>(BUTTON) * 4);
+				std::memcpy(dst + offset, header.data() + offset, static_cast<std::size_t>(button.right - button.left) * 4);
 			}
 		}
 
-		SIZE button_size = button_row_size();
+		SIZE button_size{pixel_width, header_height_pixels};
 		const BOOL presented = UpdateLayeredWindow(button_window, nullptr, &dst_pos, &button_size, dib_dc, &src_pos, 0, &blend, ULW_ALPHA);
 		std::memcpy(dst, header.data(), header.size());
 
@@ -3215,11 +3741,12 @@ void Overlay::render_frame()
 		}
 
 		// Avoid compositing the translucent button backgrounds twice.
-		for (const RECT &button : buttons)
+		for (const RECT &logical_button : buttons)
 		{
+			const RECT button = physical_rect(logical_button, zoom_percent);
 			for (int row = button.top; row < button.bottom; ++row)
 			{
-				std::memset(dst + static_cast<std::size_t>(row) * row_bytes + static_cast<std::size_t>(button.left) * 4, 0, static_cast<std::size_t>(BUTTON) * 4);
+				std::memset(dst + static_cast<std::size_t>(row) * row_bytes + static_cast<std::size_t>(button.left) * 4, 0, static_cast<std::size_t>(button.right - button.left) * 4);
 			}
 		}
 	}
@@ -3228,9 +3755,9 @@ void Overlay::render_frame()
 	// copy it from the main layer, then blank it there so it composites once.
 	if (pinned && show_cycle)
 	{
-		const RECT cycle = cycle_rect();
+		const RECT cycle = physical_rect(cycle_rect(), zoom_percent);
 		POINT cycle_dst{window_rect.left + cycle.left, window_rect.top + cycle.top};
-		SIZE cycle_size{CYCLE_BUTTON, CYCLE_BUTTON};
+		SIZE cycle_size{cycle.right - cycle.left, cycle.bottom - cycle.top};
 		POINT cycle_src{cycle.left, cycle.top};
 
 		if (!UpdateLayeredWindow(cycle_window, nullptr, &cycle_dst, &cycle_size, dib_dc, &cycle_src, 0, &blend, ULW_ALPHA))
@@ -3238,9 +3765,9 @@ void Overlay::render_frame()
 			return;
 		}
 
-		const std::size_t cycle_bytes = static_cast<std::size_t>(CYCLE_BUTTON) * 4;
+		const std::size_t cycle_bytes = static_cast<std::size_t>(cycle.right - cycle.left) * 4;
 
-		for (int row = cycle.top; row < cycle.top + CYCLE_BUTTON; ++row)
+		for (int row = cycle.top; row < cycle.bottom; ++row)
 		{
 			std::memset(dst + static_cast<std::size_t>(row) * row_bytes + static_cast<std::size_t>(cycle.left) * 4, 0, cycle_bytes);
 		}
@@ -3280,8 +3807,54 @@ LRESULT CALLBACK Overlay::wndproc(HWND hwnd, UINT message, WPARAM wparam, LPARAM
 
 	switch (message)
 	{
+		case WM_SYSCOMMAND:
+			if (self && hwnd == self->window.load() && ((wparam & 0xfff0) == SC_SIZE || (wparam & 0xfff0) == SC_MOVE))
+			{
+				return 0;
+			}
+
+			break;
+		case WM_SIZE:
+			if (self && hwnd == self->window.load() && self->button_window && self->cycle_window)
+			{
+				self->render();
+			}
+
+			break;
+		case WM_SETCURSOR:
+			if (self && hwnd == self->window.load() && !self->pinned)
+			{
+				const LRESULT edge = self->window_dragging ? self->resize_edge : LOWORD(lparam);
+
+				if (const auto cursor = window_resize_cursor(edge))
+				{
+					SetCursor(cursor);
+					return TRUE;
+				}
+
+				if (self->splitter_dragging || edge == HTCLIENT)
+				{
+					POINT point{};
+					GetCursorPos(&point);
+					ScreenToClient(hwnd, &point);
+					point = logical_point(point, self->zoom_percent);
+
+					if (self->splitter_dragging || splitter_hit_test(self->splitter_rect, point))
+					{
+						SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32644))); // IDC_SIZEWE
+						return TRUE;
+					}
+				}
+			}
+
+			break;
 		case WM_NCHITTEST:
 		{
+			if (!self)
+			{
+				break;
+			}
+
 			// The cycle-button popup is a button, never a drag handle.
 			if (self && hwnd == self->cycle_window)
 			{
@@ -3290,10 +3863,33 @@ LRESULT CALLBACK Overlay::wndproc(HWND hwnd, UINT message, WPARAM wparam, LPARAM
 
 			POINT pt{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
 			ScreenToClient(hwnd, &pt);
-			const RECT pin = pin_rect();
-			const RECT mode = mode_rect();
-			const RECT dot = dot_rect();
-			const RECT close = close_rect();
+			RECT client{};
+			GetClientRect(hwnd, &client);
+			const int width = logical_extent(client.right, self->zoom_percent);
+
+			if (hwnd == self->window.load() && !self->pinned)
+			{
+				const int border = std::max(1, RESIZE_EDGE * self->zoom_percent / 100);
+				const LRESULT edge = resize_hit_test(pt, client.right, client.bottom, border);
+
+				if (edge != HTCLIENT)
+				{
+					return edge;
+				}
+			}
+
+			pt = logical_point(pt, self->zoom_percent);
+			const RECT slider = zoom_rect(width);
+
+			if (!self->pinned && (PtInRect(&slider, pt) || splitter_hit_test(self->splitter_rect, pt)))
+			{
+				return HTCLIENT;
+			}
+
+			const RECT pin = pin_rect(width);
+			const RECT mode = mode_rect(width);
+			const RECT dot = dot_rect(width);
+			const RECT close = close_rect(width);
 			const RECT reset = reset_rect();
 			const RECT screenshot = screenshot_rect();
 			const RECT cycle = cycle_rect();
@@ -3303,8 +3899,32 @@ LRESULT CALLBACK Overlay::wndproc(HWND hwnd, UINT message, WPARAM wparam, LPARAM
 				return HTCLIENT; // buttons: always clickable, never draggable
 			}
 
-			return HTCAPTION; // the unlocked panel drags outside the buttons
+			return self->pinned ? HTTRANSPARENT : HTCAPTION;
 		}
+		case WM_NCLBUTTONDOWN:
+			if (self && hwnd == self->window.load() && !self->pinned && (wparam == HTCAPTION || (wparam >= HTLEFT && wparam <= HTBOTTOMRIGHT)))
+			{
+				RECT rect{};
+				POINT pointer{};
+
+				if (GetWindowRect(hwnd, &rect) && GetCursorPos(&pointer))
+				{
+					self->window_drag_rect = rect;
+					self->window_drag_origin = pointer;
+					self->resize_edge = wparam == HTCAPTION ? HTNOWHERE : static_cast<LRESULT>(wparam);
+					SetCapture(hwnd);
+					self->window_dragging = GetCapture() == hwnd;
+
+					if (const auto cursor = window_resize_cursor(self->resize_edge))
+					{
+						SetCursor(cursor);
+					}
+				}
+
+				return 0;
+			}
+
+			break;
 		case WM_LBUTTONDOWN:
 		{
 			if (!self || !self->animation)
@@ -3321,11 +3941,40 @@ LRESULT CALLBACK Overlay::wndproc(HWND hwnd, UINT message, WPARAM wparam, LPARAM
 				return 0;
 			}
 
-			const POINT pt{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
-			const RECT pin = pin_rect();
-			const RECT mode = mode_rect();
-			const RECT dot = dot_rect();
-			const RECT close = close_rect();
+			const POINT pointer{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+			const POINT pt = logical_point(pointer, self->zoom_percent);
+			RECT client{};
+			GetClientRect(hwnd, &client);
+			const int width = logical_extent(client.right, self->zoom_percent);
+			const RECT slider = zoom_rect(width);
+
+			if (!self->pinned && hwnd == self->window.load() && splitter_hit_test(self->splitter_rect, pt))
+			{
+				self->splitter_grab_offset = pt.x - self->splitter_rect.right;
+				SetCapture(hwnd);
+				self->splitter_dragging = GetCapture() == hwnd;
+				SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32644))); // IDC_SIZEWE
+				return 0;
+			}
+
+			if (!self->pinned && hwnd == self->window.load() && PtInRect(&slider, pt))
+			{
+				if (pt.x >= slider.left + ZOOM_LABEL_W)
+				{
+					self->zoom_drag_track = physical_rect(zoom_track_rect(width), self->zoom_percent);
+					self->pending_zoom_percent = self->zoom_percent;
+					SetCapture(hwnd);
+					self->zoom_dragging = GetCapture() == hwnd;
+					self->update_zoom(pointer.x);
+				}
+
+				return 0;
+			}
+
+			const RECT pin = pin_rect(width);
+			const RECT mode = mode_rect(width);
+			const RECT dot = dot_rect(width);
+			const RECT close = close_rect(width);
 			const RECT reset = reset_rect();
 			const RECT screenshot = screenshot_rect();
 			const RECT cycle = cycle_rect();
@@ -3396,6 +4045,56 @@ LRESULT CALLBACK Overlay::wndproc(HWND hwnd, UINT message, WPARAM wparam, LPARAM
 
 			return 0;
 		}
+		case WM_MOUSEMOVE:
+			if (self && self->window_dragging)
+			{
+				POINT point{};
+
+				if (GetCursorPos(&point))
+				{
+					self->update_window_drag(point);
+				}
+			} else if (self && self->splitter_dragging)
+			{
+				self->update_splitter(GET_X_LPARAM(lparam));
+			} else if (self && self->zoom_dragging)
+			{
+				self->update_zoom(GET_X_LPARAM(lparam));
+			}
+
+			return 0;
+		case WM_LBUTTONUP:
+			if (self && self->window_dragging)
+			{
+				POINT point{};
+
+				if (GetCursorPos(&point))
+				{
+					self->update_window_drag(point);
+				}
+
+				self->finish_window_drag();
+			} else if (self && self->splitter_dragging)
+			{
+				self->update_splitter(GET_X_LPARAM(lparam));
+				self->finish_splitter_drag();
+			} else if (self && self->zoom_dragging)
+			{
+				self->update_zoom(GET_X_LPARAM(lparam));
+				self->finish_zoom_drag(true);
+			}
+
+			return 0;
+		case WM_CAPTURECHANGED:
+		case WM_CANCELMODE:
+			if (self)
+			{
+				self->finish_window_drag();
+				self->finish_splitter_drag();
+				self->finish_zoom_drag(false);
+			}
+
+			break;
 		case WM_TIMER:
 			if (self)
 			{
@@ -3411,19 +4110,6 @@ LRESULT CALLBACK Overlay::wndproc(HWND hwnd, UINT message, WPARAM wparam, LPARAM
 			}
 
 			return 0;
-		case WM_EXITSIZEMOVE:
-		{
-			// Fired after a drag ends: persist the new top-left corner.
-			if (!self)
-			{
-				return 0;
-			}
-
-			RECT rect{};
-			GetWindowRect(hwnd, &rect);
-			save_window_position(POINT{rect.left, rect.top});
-			return 0;
-		}
 		case WM_CLOSE:
 			if (self)
 			{
