@@ -22,7 +22,7 @@ std::uint16_t word(std::span<const std::uint8_t> bytes, std::size_t offset)
 
 std::uint32_t frame_size(std::span<const std::uint8_t> bytes)
 {
-	return (std::uint32_t(word(bytes, 2)) << 16 | word(bytes, 0)) ^ 0xb06c2a20u;
+	return (std::uint32_t(word(bytes, 2)) << 16 | word(bytes, 0)) ^ 0xb06c2cbbu;
 }
 
 bool header(std::span<const std::uint8_t> bytes)

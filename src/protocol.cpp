@@ -377,7 +377,7 @@ std::optional<CastEvent> decodeCast(std::span<const std::uint8_t> body)
 
 bool isDefenseSkill(std::uint64_t skill_id)
 {
-	// Opaque server IDs: each pair is stationary / roll in block.pcap.
+	// Opaque server IDs: stationary / roll pairs from block.pcap and new.pcap.
 	// Field 20 alone also marks interactions and other held abilities.
 	switch (skill_id)
 	{
@@ -397,6 +397,8 @@ bool isDefenseSkill(std::uint64_t skill_id)
 		case 1936913740:
 		case 1902858962:
 		case 1902727890:
+		case 1962369462:
+		case 1961668046:
 			return true;
 		default:
 			return false;

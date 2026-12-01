@@ -109,13 +109,15 @@ enum class WeaponType : std::uint8_t
 	CROSSBOW = 6,
 	WAND = 7,
 	SPEAR = 8,
+	ORB = 9,
 };
 
-// A raw weapon field carries 2 * id; returns the id 1..8, or 0 when the value is
-// missing or not a valid even 2..16.
+inline constexpr auto MAX_WEAPON_ID = static_cast<std::uint8_t>(WeaponType::ORB);
+
+// A raw weapon field carries 2 * id; unsupported or odd values remain unknown.
 inline std::uint8_t weaponIdFromField(std::uint64_t value)
 {
-	if (value < 2 || value > 16 || (value & 1))
+	if (value < 2 || value > 2 * MAX_WEAPON_ID || (value & 1))
 	{
 		return 0;
 	}

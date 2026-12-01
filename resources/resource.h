@@ -4,7 +4,7 @@
 #define IDR_FONT 101
 #define IDI_APPICON 103
 
-// Equipped-weapon icons, one per WeaponType id 1..8.
+// Equipped-weapon icons, one per WeaponType.
 #define IDR_WEAPON_DAGGER 201
 #define IDR_WEAPON_SWORD 202
 #define IDR_WEAPON_SWORD2H 203
@@ -18,3 +18,4 @@
 #define IDR_RANK_GOLD 211
 #define IDR_RANK_SILVER 212
 #define IDR_RANK_BRONZE 213
+#define IDR_WEAPON_ORB 214

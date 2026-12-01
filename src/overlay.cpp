@@ -1942,8 +1942,8 @@ std::vector<std::uint8_t> load_resource(int id)
 	return std::vector<std::uint8_t>(begin, begin + size);
 }
 
-// Resource id per WeaponType id 1..8 (index 0 unused).
-constexpr int WEAPON_RESOURCE[9] = {
+// Resource id per WeaponType (index 0 unused).
+constexpr int WEAPON_RESOURCE[] = {
 	0,
 	IDR_WEAPON_DAGGER,
 	IDR_WEAPON_SWORD,
@@ -1953,7 +1953,10 @@ constexpr int WEAPON_RESOURCE[9] = {
 	IDR_WEAPON_CROSSBOW,
 	IDR_WEAPON_WAND,
 	IDR_WEAPON_SPEAR,
+	IDR_WEAPON_ORB,
 };
+
+static_assert(std::size(WEAPON_RESOURCE) == MAX_WEAPON_ID + 1);
 
 constexpr int RANK_RESOURCE[] = {IDR_RANK_GOLD, IDR_RANK_SILVER, IDR_RANK_BRONZE};
 
@@ -2436,7 +2439,7 @@ void Overlay::release_render_resources()
 	delete fonts;
 	fonts = nullptr;
 
-	for (int id = 1; id <= 8; ++id)
+	for (int id = 1; id <= MAX_WEAPON_ID; ++id)
 	{
 		delete weapon_icons[id];
 		weapon_icons[id] = nullptr;
@@ -2528,7 +2531,7 @@ void Overlay::run()
 
 		// Decode each embedded weapon icon once; the backing stream stays alive
 		// for the bitmap's lifetime (Bitmap::FromStream reads lazily).
-		for (int id = 1; id <= 8; ++id)
+		for (int id = 1; id <= MAX_WEAPON_ID; ++id)
 		{
 			const std::vector<std::uint8_t> bytes = load_resource(WEAPON_RESOURCE[id]);
 

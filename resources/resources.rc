@@ -12,6 +12,7 @@ IDR_WEAPON_BOW RCDATA "weapon-5.png"
 IDR_WEAPON_CROSSBOW RCDATA "weapon-6.png"
 IDR_WEAPON_WAND RCDATA "weapon-7.png"
 IDR_WEAPON_SPEAR RCDATA "weapon-8.png"
+IDR_WEAPON_ORB RCDATA "weapon-9.png"
 
 IDR_SKULL RCDATA "skull.png"
 IDR_HP_LIQUID RCDATA "hp-liquid.png"

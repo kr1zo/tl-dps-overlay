@@ -152,9 +152,9 @@ private:
 	Gdiplus::Bitmap *frame = nullptr;
 	std::unique_ptr<OverlayAnimation> animation;
 	std::vector<std::uint8_t> font_bytes;
-	// Equipped-weapon icons, indexed by WeaponType id 1..8 (index 0 unused).
-	Gdiplus::Bitmap *weapon_icons[9] = {};
-	IStream *weapon_streams[9] = {};
+	// Equipped-weapon icons, indexed by WeaponType (index 0 unused).
+	Gdiplus::Bitmap *weapon_icons[MAX_WEAPON_ID + 1] = {};
+	IStream *weapon_streams[MAX_WEAPON_ID + 1] = {};
 	// Leaderboard badges for places 1..3, decoded once and owned by the window thread.
 	Gdiplus::Bitmap *rank_icons[3] = {};
 	IStream *rank_streams[3] = {};
