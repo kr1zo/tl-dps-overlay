@@ -6,6 +6,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <vector>
 
 namespace dps
 {
@@ -24,6 +25,11 @@ inline constexpr std::uint16_t HOT_TAG = 0x4a63;
 
 // Entity attributes. Field 1 is the combat ID and field 2 contains the stats.
 inline constexpr std::uint16_t ENTITY_STATS_TAG = 0x6f6d;
+inline constexpr std::uint16_t LOCAL_STATS_TAG = 0x6e77;
+inline constexpr std::uint16_t LOCAL_EQUIPMENT_TAG = 0x7e7d;
+inline constexpr std::uint16_t LOCAL_UNEQUIP_TAG = 0x7e7f;
+inline constexpr std::uint16_t LOCAL_INVENTORY_TAG = 0x44fc;
+inline constexpr std::uint16_t ITEM_USE_TAG = 0x7e5f;
 
 // Login messages carry the local character's name and entity separately.
 inline constexpr std::uint16_t LOGIN_CHARACTER_TAG = 0x746b;
@@ -31,9 +37,16 @@ inline constexpr std::uint16_t LOGIN_ENTITY_TAG = 0x6f78;
 
 // generic profile can describe other players, even in a mid-session capture
 inline constexpr std::uint16_t NAME_TAG = 0x7870;
+inline constexpr std::uint16_t PARTY_CREATED_TAG = 0x7839;
 inline constexpr std::uint16_t ROSTER_TAG = 0x787f;
 inline constexpr std::uint16_t ROSTER_TAG_ALT = 0x787d;
 inline constexpr std::uint16_t ROSTER_UPDATE_TAG = 0x787e;
+inline constexpr std::uint16_t PARTY_JOIN_TAG = 0x787c;
+inline constexpr std::uint16_t PARTY_HP_TAG = 0x7861;
+inline constexpr std::uint16_t PARTY_MP_TAG = 0x7864;
+inline constexpr std::uint16_t RAID_HP_TAG = 0x1f6a;
+inline constexpr std::uint16_t RAID_MP_TAG = 0x1f6b;
+inline constexpr std::uint16_t RAID_STATUS_TAG = 0x1f6c;
 
 // secondary source of combat IDs from visible effects
 inline constexpr std::uint16_t VISIBLE_TAG = 0x6f79;
@@ -50,15 +63,12 @@ inline constexpr std::uint16_t NPC_SPAWN_TAG = 0x6f68;
 // Entity death/respawn. Field 1 is the combat entity id; field 2 is empty on
 // death and carries a nested {1: respawn_id} on respawn.
 inline constexpr std::uint16_t DEATH_TAG = 0x6f52;
+inline constexpr std::uint16_t KILL_REPORT_TAG = 0x6f55;
 
-// Entity removed from the world (despawn/reset/leave). Field 1 is the combat
-// entity id and field 2 == 1 marks removal; the same opcode also carries aggro
-// updates where field 2 is the other entity. A despawn is NOT a reliable death
-// signal (a mob reset and a player running away produce it too), so it only
-// stops a removed caster's clock.
+// Only the short form is eligible. Aggro clears can also carry field 2 == 1.
 inline constexpr std::uint16_t DESPAWN_TAG = 0x6f2e;
 inline constexpr std::uint32_t DESPAWN_ENTITY_FIELD = 1;
-inline constexpr std::uint32_t DESPAWN_STATE_FIELD = 2; // varint: 1 = removed
+inline constexpr std::uint32_t DESPAWN_STATE_FIELD = 2;
 
 // Local player zone transition (position plus two different zone hashes).
 inline constexpr std::uint16_t ZONE_CHANGE_TAG = 0x7a6c;
@@ -77,6 +87,7 @@ inline constexpr std::uint32_t FIELD_HIT_RESULT = 6; // varint
 // Set (1) on a killing blow. This is the only reliable death signal for the
 // local player: their own death is not echoed back as a 0x6f52 record.
 inline constexpr std::uint32_t FIELD_KILLED = 7; // varint
+inline constexpr std::uint32_t FIELD_HEAVY = 19; // nonzero flag, not a damage multiplier
 
 inline constexpr std::uint32_t DOT_CASTER_FIELD = 4;
 inline constexpr std::uint32_t DOT_TARGET_FIELD = 2;
@@ -162,8 +173,15 @@ struct DamageEvent
 	std::uint64_t target_hp = 0;  // field 9 / 2 (0 when absent)
 	std::uint64_t caster_id = 0;  // field 3
 	std::uint64_t target_id = 0;  // field 2
-	std::uint64_t hit_result = 0; // field 6 (1/6/7/10 = mob target, else PvP/player)
+	std::uint64_t hit_result = 0; // field 6
 	bool killed = false;		  // field 7 (1 = this hit killed the target)
+	bool heavy = false;			  // field 19; damage already includes the amplification
+
+	bool isCritical() const
+	{
+		// Only outcome 6 was confirmed on the dummy. A maximum roll alone is ambiguous.
+		return has_hit_result && hit_result == 6;
+	}
 };
 
 // A confirmed periodic damage tick (0x4a62).
@@ -195,16 +213,27 @@ struct CastEvent
 	bool q_attack = false;		// field 18 == 1, shared by both Q attack types
 };
 
-struct EntityMaxHp
+enum class Charge : std::uint8_t
 {
-	std::uint64_t entity_id;
-	std::uint64_t max_hp;
+	UNKNOWN,
+	UNEQUIPPED,
+	PLUS_10,
+	PLUS_15,
 };
 
-struct EntityHp
+enum class ItemUse
 {
-	std::uint64_t entity_id;
-	std::uint64_t hp;
+	OTHER,
+	SINGLE,
+	LAST_CHARGE,
+};
+
+struct EntityStats
+{
+	std::uint64_t entity_id = 0;
+	std::optional<std::uint64_t> hp;
+	std::optional<std::uint64_t> max_hp;
+	std::optional<Charge> charge; // absent when this update does not touch the slot
 };
 
 struct CharacterName
@@ -213,12 +242,21 @@ struct CharacterName
 	std::string name;
 };
 
+// Profile views borrow the message body for the duration of Decoder::onMessage.
+struct RosterUpdate
+{
+	std::uint64_t party_id = 0;
+	std::uint64_t leader_id = 0;
+	std::vector<std::span<const std::uint8_t>> profiles;
+};
+
 // A named visible entity: the combat entity id and character id behind a name.
 struct VisibleEntity
 {
 	std::string name;
 	std::uint64_t char_id = 0;
 	std::uint64_t entity_id = 0;
+	Charge charge = Charge::UNKNOWN;
 };
 
 // server-side monster name without localization
@@ -252,14 +290,13 @@ std::optional<CastEvent> decodeCast(std::span<const std::uint8_t> body);
 // Both stationary and roll variants, confirmed by the annotated block capture.
 bool isDefenseSkill(std::uint64_t skill_id);
 
-// Decodes the optional maximum HP in field 2.7.1 of an entity attributes update.
-std::optional<EntityMaxHp> decodeEntityMaxHp(std::span<const std::uint8_t> body);
-
-// Current HP from field 2.4.1, including zero without a maximum-HP update.
-std::optional<EntityHp> decodeEntityHp(std::span<const std::uint8_t> body);
+std::optional<EntityStats> decodeEntityStats(std::span<const std::uint8_t> body);
+std::optional<Charge> decodeLocalCharge(std::uint16_t opcode, std::span<const std::uint8_t> body);
+ItemUse decodeItemUse(std::span<const std::uint8_t> body);
 
 std::optional<CharacterName> decodeLoginCharacter(std::span<const std::uint8_t> body);
 std::optional<std::uint64_t> decodeLoginEntity(std::span<const std::uint8_t> body);
+RosterUpdate decodeRoster(std::uint16_t opcode, std::span<const std::uint8_t> body);
 
 // Decodes a 0x6f79 body. Returns nullopt unless a plausible name, a character
 // id and a combat entity id are all present.
@@ -276,9 +313,9 @@ std::optional<std::uint64_t> decodeNpcSpawn(std::span<const std::uint8_t> body);
 // is missing.
 std::optional<DeathEvent> decodeDeath(std::span<const std::uint8_t> body);
 
-// Decodes a 0x6f2e body into the removed entity id. Returns nullopt unless the
-// body matches the despawn shape (field 1 = entity id, field 2 == 1), so the
-// aggro updates that share this opcode (field 2 = the other entity id) are ignored.
+// A kill report identifies the victim but contributes no additional damage.
+std::optional<std::uint64_t> decodeKillReport(std::span<const std::uint8_t> body);
+// Only {1: entity, 2: 1} can stop a caster without marking a death.
 std::optional<std::uint64_t> decodeDespawn(std::span<const std::uint8_t> body);
 
 // True when the 0x7a6c body carries two different zone hashes (a real zone

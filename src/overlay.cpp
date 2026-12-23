@@ -64,6 +64,7 @@ constexpr double Q_RIPPLE_SECONDS = 0.55;
 constexpr double Q_BEAT_SECONDS = 0.45; // leaves 100 ms of overlap between ripples
 constexpr double GLINT_PERIOD_SECONDS = 3.0;
 constexpr double GLINT_SWEEP_SECONDS = 0.65;
+constexpr double ICON_GLINT_DELAY = 0.08;
 constexpr int LIQUID_FRAMES = 40;
 constexpr double LIQUID_SCROLL_PX_PER_SECOND = 32.0;
 constexpr auto TEXT_STYLE = FontStyleBold;
@@ -71,7 +72,7 @@ constexpr float MESSAGE_INSET = 4.0f;
 const Color WHITE_TEXT(255, 245, 248, 250);
 const Color OUTLINE_COLOR(255, 14, 16, 20);
 const Color ERROR_TEXT(255, 255, 92, 92); // bright, fully opaque so errors stand out
-// The damage bar and the number drawn on it share the player's rank colour; the
+// The damage bar and the number drawn on it share the player's damage-rank colour; the
 // number mixes this much white in so it stays clearly lighter than its own fill.
 constexpr float DAMAGE_TEXT_LIGHTEN = 0.55f;
 // Healing splits into two greens so the green total stays readable on top of its
@@ -84,14 +85,16 @@ const Color HEAL_BAR_GREEN(255, 88, 176, 104);
 const Color STALE_GRAY(255, 136, 142, 148);
 const Color Q_INDICATOR_VIOLET(255, 205, 105, 255);
 const Color CONTROL_ON_GREEN(255, 95, 204, 138);
+const Color SORT_DPS_BLUE(255, 120, 175, 255);
+const Color SORT_CRITICAL_ORANGE(255, 255, 165, 80);
 const Color PANEL_BACKGROUND(200, 16, 18, 22);
 const Color SPLITTER_COLOR(200, 136, 142, 148);
 
 // list column widths include the role icon and text padding
 constexpr int RANK_W = 26;
-constexpr int RANK_ICON_SIZE = 24;
-constexpr int WEAPON_ICON = 18;	 // each equipped-weapon icon, drawn at the name column's left edge
-constexpr int WEAPON_GAP = 2;	 // gap between the two weapon icons
+constexpr float MEMBER_W = 18.0f;
+constexpr int WEAPON_ICON = 18; // each equipped-weapon icon, drawn at the name column's left edge
+constexpr int WEAPON_GAP = 2;
 constexpr int ICON_NAME_GAP = 2; // gap between the icons and the name text
 constexpr int DPS_W = 84;		 // keep the /s suffix at the normal font size for typical values
 constexpr int RANK_X = MARGIN;
@@ -100,13 +103,18 @@ constexpr int COLUMN_GAP = 4;
 constexpr int SPLITTER_WIDTH = 2;
 constexpr int SPLITTER_HIT_HALF_WIDTH = 10;
 constexpr int BAR_W = 178; // Minimum contribution width also defines the number-cell proportions.
-constexpr int NAME_ICON_W = 2 * WEAPON_ICON + WEAPON_GAP + ICON_NAME_GAP;
+constexpr int CHARGE_X = NAME_X + 2 * (WEAPON_ICON + WEAPON_GAP);
+constexpr int NAME_ICON_W = CHARGE_X - NAME_X + WEAPON_ICON + ICON_NAME_GAP;
 constexpr int FIXED_ROW_W = NAME_X + NAME_ICON_W + 2 * COLUMN_GAP + BAR_W + DPS_W + MARGIN;
 constexpr int DAMAGE_PERCENT_W = 40;	// minimum percentage cell; amounts share the remaining width
 constexpr float BAR_LABEL_INSET = 3.0f; // leave room for each value's outline
 
-// Screenshot and reset sit on the left; DoT, capture mode, lock and close on the right.
+// Screenshot/reset sit on the left; list controls, DoT, capture mode, lock and close on the right.
 constexpr int BUTTON = 20;
+constexpr std::array SORT_LABELS{L"УРОН", L"ДПС", L"ХПС", L"КРИТЫ", L"МОЩНЫЕ", L"УДАРЫ"};
+constexpr std::array FILTER_LABELS{L"ВСЕ", L"ПАТИ", L"РЕЙД", L"НЕЙТРАЛЫ"};
+static_assert(SORT_LABELS.size() == static_cast<std::size_t>(SortMode::COUNT));
+static_assert(FILTER_LABELS.size() == static_cast<std::size_t>(PlayerFilter::COUNT));
 constexpr float CONTROL_GLYPH_SIZE = 12.0f;
 constexpr float CONTROL_STROKE = 2.0f;
 constexpr int BUTTON_GAP = 4;
@@ -117,6 +125,8 @@ enum class ControlButton
 {
 	SCREENSHOT,
 	RESET,
+	SORT,
+	FILTER,
 	DOT,
 	MODE,
 	PIN,
@@ -477,11 +487,59 @@ RECT dot_rect(int width)
 	return RECT{right - BUTTON, BUTTON_ROW_TOP, right, BUTTON_ROW_TOP + BUTTON};
 }
 
-RECT zoom_rect(int width)
+constexpr int label_button_width(const auto &labels)
+{
+	std::size_t longest = 0;
+
+	for (std::wstring_view label : labels)
+	{
+		longest = std::max(longest, label.size());
+	}
+
+	// Monospaced 13 px text uses 8 px per glyph plus outline and padding at both ends.
+	return static_cast<int>(longest) * 8 + 14;
+}
+
+RECT filter_rect(int width)
 {
 	const int right = dot_rect(width).left - BUTTON_GAP;
+	constexpr int button_width = label_button_width(FILTER_LABELS);
 
-	return RECT{right - ZOOM_CONTROL_W, BUTTON_ROW_TOP, right, BUTTON_ROW_TOP + BUTTON};
+	return RECT{right - button_width, BUTTON_ROW_TOP, right, BUTTON_ROW_TOP + BUTTON};
+}
+
+RECT sort_rect(int width)
+{
+	const int right = filter_rect(width).left - BUTTON_GAP;
+	constexpr int button_width = label_button_width(SORT_LABELS);
+
+	return RECT{right - button_width, BUTTON_ROW_TOP, right, BUTTON_ROW_TOP + BUTTON};
+}
+
+RECT screenshot_rect()
+{
+	return RECT{BUTTON_EDGE, BUTTON_ROW_TOP, BUTTON_EDGE + BUTTON, BUTTON_ROW_TOP + BUTTON};
+}
+
+RECT reset_rect()
+{
+	const int left = screenshot_rect().right + BUTTON_GAP;
+
+	return RECT{left, BUTTON_ROW_TOP, left + BUTTON, BUTTON_ROW_TOP + BUTTON};
+}
+
+auto header_buttons(int width)
+{
+	return std::array{screenshot_rect(), reset_rect(), sort_rect(width), filter_rect(width), dot_rect(width), mode_rect(width), pin_rect(width), close_rect(width)};
+}
+
+RECT zoom_rect(int width)
+{
+	constexpr int COUNTDOWN_W = 26; // Two digits and their outlines at the minimum window width.
+	const int right = sort_rect(width).left - BUTTON_GAP;
+	const int min_left = reset_rect().right + 2 * BUTTON_GAP + COUNTDOWN_W;
+
+	return RECT{std::max(min_left, right - ZOOM_CONTROL_W), BUTTON_ROW_TOP, right, BUTTON_ROW_TOP + BUTTON};
 }
 
 RECT zoom_track_rect(int width)
@@ -516,18 +574,6 @@ void draw_zoom(Graphics &g, const FontFamily *family, int width, int zoom)
 	const Pen outline(OUTLINE_COLOR, 1.0f);
 	g.FillEllipse(&thumb, thumb_x - 4.0f, y - 4.0f, 8.0f, 8.0f);
 	g.DrawEllipse(&outline, thumb_x - 4.0f, y - 4.0f, 8.0f, 8.0f);
-}
-
-RECT screenshot_rect()
-{
-	return RECT{BUTTON_EDGE, BUTTON_ROW_TOP, BUTTON_EDGE + BUTTON, BUTTON_ROW_TOP + BUTTON};
-}
-
-RECT reset_rect()
-{
-	const int left = screenshot_rect().right + BUTTON_GAP;
-
-	return RECT{left, BUTTON_ROW_TOP, left + BUTTON, BUTTON_ROW_TOP + BUTTON};
 }
 
 // The target-cycle button, left of the target name and vertically centred in the
@@ -778,8 +824,16 @@ void add_outline_rect(GraphicsPath &path, const RectF &rect, float radius, bool 
 
 // Damage-share outlines on the HP bar's empty (already removed) portion. Each
 // visible caster contributes one outlined, unfilled segment sized by its share of
-// the target's total damage, laid left to right in list order (rank 1 first).
-void draw_hp_damage_shares(Graphics &g, const RectF &bar, float hp_fraction, const std::vector<std::pair<double, Color>> &segments)
+// the target's total damage, always laid left to right in damage-rank order.
+struct DamageShareSegment
+{
+	double start_fraction;
+	double end_fraction;
+	Color color;
+};
+
+// Hidden rows leave gaps at their original damage-ranked positions.
+void draw_hp_damage_shares(Graphics &g, const RectF &bar, float hp_fraction, const std::vector<DamageShareSegment> &segments)
 {
 	if (segments.empty() || hp_fraction >= 1.0f)
 	{
@@ -796,17 +850,17 @@ void draw_hp_damage_shares(Graphics &g, const RectF &bar, float hp_fraction, con
 	const float corner_radius = CORNER_RADIUS - INSET;
 	constexpr float SEG_GAP = 1.0f; // keep adjacent outlines from merging into one line
 
-	float x = empty_start;
-
-	for (std::size_t i = 0; i < segments.size(); ++i)
+	for (const auto &[start_fraction, end_fraction, color] : segments)
 	{
-		const auto &[share, color] = segments[i];
-		const float width = empty_width * static_cast<float>(std::clamp(share, 0.0, 1.0));
+		const float x = empty_start + empty_width * static_cast<float>(std::clamp(start_fraction, 0.0, 1.0));
+		const float end = empty_start + empty_width * static_cast<float>(std::clamp(end_fraction, 0.0, 1.0));
+		const float width = end - x;
 
 		if (width > SEG_GAP)
 		{
-			const bool first = (i == 0);
-			const bool last = (i + 1 == segments.size());
+			const bool first = start_fraction <= 0.0;
+			// Hidden players still own the remaining portion of the bar.
+			const bool on_right_edge = end_fraction >= 1.0;
 			// The first segment touches the bar's rounded left edge only at 0 HP,
 			// when the empty region starts at the bar's own left border.
 			const bool on_left_edge = first && hp_fraction <= 0.0f;
@@ -816,18 +870,16 @@ void draw_hp_damage_shares(Graphics &g, const RectF &bar, float hp_fraction, con
 			// half-gap from the neighbouring outline.
 			const float left = on_left_edge ? bar.X + INSET
 											: (first ? x + 1.0f : x + SEG_GAP * 0.5f);
-			const float right = last ? bar.GetRight() - INSET : x + width - SEG_GAP * 0.5f;
+			const float right = on_right_edge ? bar.GetRight() - INSET : end - SEG_GAP * 0.5f;
 
 			if (right > left)
 			{
 				GraphicsPath outline;
-				add_outline_rect(outline, RectF(left, top, right - left, bottom - top), corner_radius, on_left_edge, last, on_left_edge, last);
+				add_outline_rect(outline, RectF(left, top, right - left, bottom - top), corner_radius, on_left_edge, on_right_edge, on_left_edge, on_right_edge);
 				Pen pen(color, 1.0f);
 				g.DrawPath(&pen, &outline);
 			}
 		}
-
-		x += width;
 	}
 }
 
@@ -872,6 +924,136 @@ double share_fraction(std::uint64_t damage, std::uint64_t total)
 	}
 
 	return static_cast<double>(damage) / static_cast<double>(total);
+}
+
+double row_metric(const CasterStat &stat, SortMode mode)
+{
+	switch (mode)
+	{
+		case SortMode::HEAL:
+			return stat.hps;
+		case SortMode::CRITICAL:
+			return stat.criticalPercent();
+		case SortMode::HEAVY:
+			return stat.heavyPercent();
+		case SortMode::HITS:
+			return static_cast<double>(stat.hits);
+		default:
+			return stat.dps;
+	}
+}
+
+std::vector<CasterKey> casters_by_damage(const CombatSummary &summary)
+{
+	std::vector<CasterKey> order;
+	order.reserve(summary.casters.size());
+
+	for (const auto &[key, stat] : summary.casters)
+	{
+		order.push_back(key);
+	}
+
+	std::sort(order.begin(), order.end(), [&](const CasterKey &a, const CasterKey &b) {
+		const auto left = summary.casters.at(a).damage;
+		const auto right = summary.casters.at(b).damage;
+
+		return left != right ? left > right : a < b;
+	});
+
+	return order;
+}
+
+bool matches_filter(Affiliation affiliation, PlayerFilter filter)
+{
+	switch (filter)
+	{
+		case PlayerFilter::PARTY:
+			return affiliation == Affiliation::SELF || affiliation == Affiliation::PARTY;
+		case PlayerFilter::RAID:
+			return affiliation != Affiliation::UNKNOWN;
+		case PlayerFilter::NEUTRAL:
+			return affiliation == Affiliation::UNKNOWN;
+		default:
+			return true;
+	}
+}
+
+std::vector<CasterKey> list_order(const CombatSummary &summary, std::vector<CasterKey> order, SortMode mode, PlayerFilter filter)
+{
+	// Keep the full damage order for colours and HP gaps, even for hidden players.
+	if (filter != PlayerFilter::ALL)
+	{
+		std::erase_if(order, [&](const CasterKey &key) {
+			return !matches_filter(summary.casters.at(key).affiliation, filter);
+		});
+	}
+
+	if (mode != SortMode::AUTO)
+	{
+		// Equal metrics retain damage rank, then identity: no arbitrary row jitter.
+		std::stable_sort(order.begin(), order.end(), [&](const CasterKey &a, const CasterKey &b) {
+			return row_metric(summary.casters.at(a), mode) > row_metric(summary.casters.at(b), mode);
+		});
+	}
+
+	return order;
+}
+
+std::vector<DamageShareSegment> hp_damage_segments(const CombatSummary &summary, const std::vector<CasterKey> &damage_order, const std::vector<CasterKey> &list_order, int visible_rows)
+{
+	std::vector<DamageShareSegment> segments;
+	std::uint64_t accumulated_damage = 0;
+	int damage_rank = 0;
+	const auto visible_end = list_order.begin() + visible_rows;
+
+	for (const auto &key : damage_order)
+	{
+		++damage_rank;
+		const auto damage = summary.casters.at(key).damage;
+		const auto start = accumulated_damage;
+		accumulated_damage += damage;
+
+		if (damage > 0 && std::find(list_order.begin(), visible_end, key) != visible_end)
+		{
+			segments.push_back({share_fraction(start, summary.total_damage), share_fraction(accumulated_damage, summary.total_damage), rank_color(damage_rank)});
+		}
+	}
+
+	return segments;
+}
+
+Color sort_color(SortMode mode)
+{
+	switch (mode)
+	{
+		case SortMode::DPS:
+			return SORT_DPS_BLUE;
+		case SortMode::HEAL:
+			return HEAL_TEXT_GREEN;
+		case SortMode::CRITICAL:
+			return SORT_CRITICAL_ORANGE;
+		case SortMode::HEAVY:
+			return Q_INDICATOR_VIOLET;
+		case SortMode::HITS:
+			return WHITE_TEXT;
+		default:
+			return STALE_GRAY;
+	}
+}
+
+Color filter_color(PlayerFilter filter)
+{
+	switch (filter)
+	{
+		case PlayerFilter::PARTY:
+			return SORT_DPS_BLUE;
+		case PlayerFilter::RAID:
+			return HEAL_TEXT_GREEN;
+		case PlayerFilter::NEUTRAL:
+			return WHITE_TEXT;
+		default:
+			return STALE_GRAY;
+	}
 }
 
 // The font is monospaced. Cache outlined numeric glyphs once per colour instead
@@ -1005,7 +1187,7 @@ void draw_defense_glass(Graphics &g, float row_y, const DefenseIndicator &indica
 	const bool perfect = indicator.phase == DefensePhase::PERFECT;
 	const double age = indicator.age;
 	const double flash = active ? 0.0 : std::pow(std::max(0.0, 1.0 - std::max(0.0, age - DEFENSE_FLASH_HOLD_SECONDS) / (DEFENSE_FLASH_SECONDS - DEFENSE_FLASH_HOLD_SECONDS)), 2.0);
-	const float name_x = NAME_X + 2 * WEAPON_ICON + WEAPON_GAP + ICON_NAME_GAP;
+	const float name_x = NAME_X + NAME_ICON_W;
 	const RectF pane(name_x, row_y + 2.0f, NAME_X + layout.name_width() - name_x, ROW_HEIGHT - 4.0f);
 	const auto tint = [&](double alpha, bool pale = false) {
 		const BYTE visible_alpha = static_cast<BYTE>(std::clamp(alpha, 0.0, 255.0));
@@ -1197,6 +1379,16 @@ void draw_screenshot_icon(Graphics &g, int left, int top)
 		g.DrawPolygon(&p, body, 8);
 		g.DrawEllipse(&p, cx - 2.0f, cy - 1.0f, 4.0f, 4.0f);
 	}, 1.5f, Color(255, 205, 210, 215));
+}
+
+void draw_button_label(Graphics &g, const FontFamily *family, const RECT &bounds, const wchar_t *label, Color color)
+{
+	StringFormat format(StringFormatFlagsNoWrap);
+	format.SetAlignment(StringAlignmentCenter);
+	format.SetLineAlignment(StringAlignmentCenter);
+	const float size = DAMAGE_PERCENT_SIZE;
+	const RectF rect(static_cast<float>(bounds.left), bounds.top + center_nudge(size), static_cast<float>(bounds.right - bounds.left), static_cast<float>(bounds.bottom - bounds.top));
+	draw_text_label(g, label, family, size, color, rect, &format);
 }
 
 void draw_reset_icon(Graphics &g, int left, int top)
@@ -1703,7 +1895,7 @@ std::wstring settings_path()
 	return path;
 }
 
-// Optional trailing values keep older configs compatible: mode, DoT, size, zoom, column.
+// Optional trailing values keep older configs compatible: mode, DoT, size, zoom, column, sort, filter.
 struct Settings
 {
 	int x = 24;
@@ -1715,6 +1907,8 @@ struct Settings
 	int height = DEFAULT_HEIGHT;
 	int zoom = DEFAULT_ZOOM;
 	int contribution_width = BAR_W;
+	SortMode sort = SortMode::AUTO;
+	PlayerFilter filter = PlayerFilter::ALL;
 };
 
 // The capture thread's startup fallback can overlap window-thread setting changes.
@@ -1751,7 +1945,8 @@ bool read_settings(Settings &settings)
 	long long parsed_width = DEFAULT_WIDTH, parsed_height = DEFAULT_HEIGHT;
 	long long parsed_zoom = DEFAULT_ZOOM;
 	long long parsed_contribution_width = BAR_W;
-	const int count = sscanf_s(buffer, "%d %d %d %d %d %lld %lld %lld %lld", &parsed_x, &parsed_y, &parsed_locked, &parsed_mode, &parsed_periodic, &parsed_width, &parsed_height, &parsed_zoom, &parsed_contribution_width);
+	long long parsed_sort = 0, parsed_filter = 0;
+	const int count = sscanf_s(buffer, "%d %d %d %d %d %lld %lld %lld %lld %lld %lld", &parsed_x, &parsed_y, &parsed_locked, &parsed_mode, &parsed_periodic, &parsed_width, &parsed_height, &parsed_zoom, &parsed_contribution_width, &parsed_sort, &parsed_filter);
 
 	if (count < 3)
 	{
@@ -1767,6 +1962,8 @@ bool read_settings(Settings &settings)
 	settings.height = static_cast<int>(std::clamp(parsed_height, 1LL, static_cast<long long>(std::numeric_limits<int>::max())));
 	settings.zoom = static_cast<int>(std::clamp(parsed_zoom, static_cast<long long>(MIN_ZOOM), static_cast<long long>(MAX_ZOOM)));
 	settings.contribution_width = static_cast<int>(std::clamp(parsed_contribution_width, static_cast<long long>(BAR_W), static_cast<long long>(std::numeric_limits<int>::max())));
+	settings.sort = parsed_sort >= 0 && parsed_sort < static_cast<long long>(SortMode::COUNT) ? static_cast<SortMode>(parsed_sort) : SortMode::AUTO;
+	settings.filter = parsed_filter >= 0 && parsed_filter < static_cast<long long>(PlayerFilter::COUNT) ? static_cast<PlayerFilter>(parsed_filter) : PlayerFilter::ALL;
 	return true;
 }
 
@@ -1790,7 +1987,7 @@ void write_settings(const Settings &settings)
 	}
 
 	char buffer[128];
-	const int length = std::snprintf(buffer, sizeof(buffer), "%d %d %d %d %d %d %d %d %d", settings.x, settings.y, settings.locked ? 1 : 0, settings.mode == CaptureMode::RawSocket ? 1 : 0, settings.include_periodic_damage ? 1 : 0, settings.width, settings.height, settings.zoom, settings.contribution_width);
+	const int length = std::snprintf(buffer, sizeof(buffer), "%d %d %d %d %d %d %d %d %d %d %d", settings.x, settings.y, settings.locked ? 1 : 0, settings.mode == CaptureMode::RawSocket ? 1 : 0, settings.include_periodic_damage ? 1 : 0, settings.width, settings.height, settings.zoom, settings.contribution_width, static_cast<int>(settings.sort), static_cast<int>(settings.filter));
 	DWORD written = 0;
 	WriteFile(file, buffer, static_cast<DWORD>(length), &written, nullptr);
 	CloseHandle(file);
@@ -1911,6 +2108,26 @@ void save_periodic_damage(bool enabled)
 	write_settings(settings);
 }
 
+void load_list_settings(SortMode &sort, PlayerFilter &filter)
+{
+	std::lock_guard lock(settings_mutex);
+	Settings settings;
+	read_settings(settings);
+
+	sort = settings.sort;
+	filter = settings.filter;
+}
+
+void save_list_settings(SortMode sort, PlayerFilter filter)
+{
+	std::lock_guard lock(settings_mutex);
+	Settings settings;
+	read_settings(settings);
+	settings.sort = sort;
+	settings.filter = filter;
+	write_settings(settings);
+}
+
 std::vector<std::uint8_t> load_resource(int id)
 {
 	// RT_RCDATA resolves to the ANSI form without UNICODE; use the wide form.
@@ -1958,7 +2175,7 @@ constexpr int WEAPON_RESOURCE[] = {
 
 static_assert(std::size(WEAPON_RESOURCE) == MAX_WEAPON_ID + 1);
 
-constexpr int RANK_RESOURCE[] = {IDR_RANK_GOLD, IDR_RANK_SILVER, IDR_RANK_BRONZE};
+constexpr int CHARGE_RESOURCE[] = {0, IDR_CHARGE_EMPTY, IDR_CHARGE_10, IDR_CHARGE_15};
 
 // Decodes an embedded PNG into a GDI+ bitmap. Bitmap::FromStream reads lazily,
 // so the returned stream must outlive the bitmap and is returned in stream_out.
@@ -2007,6 +2224,8 @@ struct OverlayAnimation
 		bool stale = false;
 		std::uint8_t first_weapon = 0;
 		std::uint8_t second_weapon = 0;
+		Charge charge = Charge::UNKNOWN;
+		Affiliation affiliation = Affiliation::UNKNOWN;
 		bool operator==(const Identity &) const = default;
 	};
 
@@ -2015,7 +2234,7 @@ struct OverlayAnimation
 		AnimatedValue position;
 		AnimatedValue damage;
 		AnimatedValue healing;
-		AnimatedValue dps;
+		AnimatedValue metric;
 		AnimatedValue damage_share;
 		AnimatedValue dps_trend;
 		double sampled_dps = 0.0;
@@ -2032,6 +2251,7 @@ struct OverlayAnimation
 		std::unique_ptr<Bitmap> image;
 	};
 
+	std::map<Affiliation, std::unique_ptr<Bitmap>> member_icons;
 	std::map<Bitmap *, IconGlint> icon_glints;
 	std::vector<std::uint8_t> button_pixels;
 	std::map<CasterKey, Row> rows;
@@ -2048,6 +2268,7 @@ struct OverlayAnimation
 	std::uint64_t target = 0;
 	std::uint64_t last_damage = 0;
 	bool include_periodic_damage = true;
+	SortMode sort_mode = SortMode::AUTO;
 	bool q_visible = false;
 	double q_started = 0.0;
 	double q_previous = 0.0;
@@ -2082,7 +2303,7 @@ void draw_button_background(Graphics &g, const RECT &bounds, ControlButton butto
 	const double pressed_at = visual.button_pressed_at[static_cast<std::size_t>(button)];
 	const double remaining = std::clamp(1.0 - (now - pressed_at) / BUTTON_PRESS_SECONDS, 0.0, 1.0);
 	const double strength = remaining * remaining;
-	const RectF rect(static_cast<float>(bounds.left), static_cast<float>(bounds.top), BUTTON, BUTTON);
+	const RectF rect(static_cast<float>(bounds.left), static_cast<float>(bounds.top), static_cast<float>(bounds.right - bounds.left), static_cast<float>(bounds.bottom - bounds.top));
 	const Color background(static_cast<BYTE>(120 + 100 * strength), static_cast<BYTE>(30 + 65 * strength), static_cast<BYTE>(34 + 65 * strength), static_cast<BYTE>(40 + 65 * strength));
 	fill_rounded(g, background, rect, CORNER_RADIUS);
 
@@ -2110,6 +2331,21 @@ std::uint64_t rounded_count(double value)
 std::uint64_t animated_count(const AnimatedValue &value, std::uint64_t exact, double now)
 {
 	return value.active(now) ? rounded_count(value.value(now)) : exact;
+}
+
+std::wstring metric_label(double value, SortMode mode)
+{
+	if (mode == SortMode::HEAVY || mode == SortMode::CRITICAL)
+	{
+		return std::format(L"{:.1f}%", value);
+	}
+
+	if (mode == SortMode::HITS)
+	{
+		return std::to_wstring(rounded_count(value));
+	}
+
+	return compact_value(rounded_count(value)) + L"/s";
 }
 
 void update_dps_trend(OverlayAnimation::Row &row, double dps, double now, bool inactive)
@@ -2142,7 +2378,7 @@ void update_dps_trend(OverlayAnimation::Row &row, double dps, double now, bool i
 Color dps_trend_color(double trend)
 {
 	// NumericAtlas caches by ARGB; 65 palette entries keep smooth transitions bounded.
-	const double strength = std::round(std::clamp(std::abs(trend), 0.0, 1.0) * 32.0) / 32.0;
+	const double strength = std::ceil(std::clamp(std::abs(trend), 0.0, 1.0) * 32.0) / 32.0;
 	const auto blend = [](Color from, Color to, double amount) {
 		const auto channel = [amount](BYTE a, BYTE b) {
 			return static_cast<BYTE>(std::lround(a + (b - a) * amount));
@@ -2151,26 +2387,17 @@ Color dps_trend_color(double trend)
 		return Color(255, channel(from.GetR(), to.GetR()), channel(from.GetG(), to.GetG()), channel(from.GetB(), to.GetB()));
 	};
 
-	if (trend >= 0.0)
+	if (strength == 0.0)
 	{
-		return blend(WHITE_TEXT, Color(255, 114, 198, 142), strength);
+		return WHITE_TEXT;
 	}
 
-	const Color yellow(255, 239, 214, 139);
-	const Color orange(255, 234, 166, 102);
-	const Color red(255, 230, 112, 110);
-
-	if (strength <= 0.25)
+	if (trend > 0.0)
 	{
-		return blend(WHITE_TEXT, yellow, strength / 0.25);
+		return blend(Color(255, 164, 230, 174), Color(255, 65, 168, 96), strength);
 	}
 
-	if (strength <= 0.6)
-	{
-		return blend(yellow, orange, (strength - 0.25) / 0.35);
-	}
-
-	return blend(orange, red, (strength - 0.6) / 0.4);
+	return blend(Color(255, 242, 182, 114), Color(255, 230, 96, 92), strength);
 }
 
 void draw_liquid(Graphics &g, Bitmap *liquid, Bitmap *muted_liquid, const RectF &bar, float fraction, double now)
@@ -2212,10 +2439,10 @@ void draw_liquid(Graphics &g, Bitmap *liquid, Bitmap *muted_liquid, const RectF 
 	g.DrawPath(&border, &shape);
 }
 
-// Multiply the smooth highlight by the PNG alpha, keeping transparent holes intact.
+// Multiply the smooth highlight by the icon alpha, keeping transparent holes intact.
 void draw_icon_glint(Graphics &g, Bitmap *icon, int x, int y, int size, double phase, OverlayAnimation &visual)
 {
-	if (!icon || phase >= GLINT_SWEEP_SECONDS)
+	if (!icon || phase < 0.0 || phase >= GLINT_SWEEP_SECONDS)
 	{
 		return;
 	}
@@ -2272,14 +2499,81 @@ void draw_icon_glint(Graphics &g, Bitmap *icon, int x, int y, int size, double p
 	g.DrawImage(cache.image.get(), x, y, size, size);
 }
 
-void cache_row_identity(OverlayAnimation::Row &row, const CasterKey &caster, int rank, const CombatSummary &summary, const FontFamily *family, Bitmap *const *icons, Bitmap *const *rank_icons, const Layout &layout, int density)
+Color member_color(Affiliation affiliation, BYTE alpha = 255)
+{
+	if (affiliation == Affiliation::UNKNOWN)
+	{
+		return WHITE_TEXT;
+	}
+
+	return affiliation == Affiliation::RAID ? Color(alpha, 208, 208, 208) : Color(alpha, 108, 183, 255);
+}
+
+std::unique_ptr<Bitmap> make_member_icon(Affiliation affiliation)
+{
+	// A square at double density keeps the edges smooth up to 150% zoom.
+	auto icon = std::make_unique<Bitmap>(ROW_HEIGHT * 2, ROW_HEIGHT * 2, PixelFormat32bppPARGB);
+
+	if (icon->GetLastStatus() != Ok)
+	{
+		throw std::runtime_error("Member icon allocation failed");
+	}
+
+	constexpr float X = ROW_HEIGHT / 2.0f;
+	constexpr float LEFT = X - MEMBER_W / 2.0f;
+	constexpr float RIGHT = X + MEMBER_W / 2.0f;
+	GraphicsPath shape;
+	shape.AddBezier(X - 2.5f, 10.5f, X - 5.5f, 6.5f, X - 4.0f, 2.0f, X, 2.0f);
+	shape.AddBezier(X, 2.0f, X + 4.0f, 2.0f, X + 5.5f, 6.5f, X + 2.5f, 10.5f);
+	shape.AddBezier(X + 2.5f, 10.5f, X + 2.0f, 12.5f, RIGHT, 11.0f, RIGHT, 19.0f);
+	shape.AddLine(RIGHT, 19.0f, RIGHT, 24.0f);
+	shape.AddArc(RIGHT - 4.0f, 22.0f, 4.0f, 4.0f, 0.0f, 90.0f);
+	shape.AddArc(LEFT, 22.0f, 4.0f, 4.0f, 90.0f, 90.0f);
+	shape.AddLine(LEFT, 24.0f, LEFT, 19.0f);
+	shape.AddBezier(LEFT, 19.0f, LEFT, 11.0f, X - 2.0f, 12.5f, X - 2.5f, 10.5f);
+	shape.CloseFigure();
+
+	constexpr BYTE FILL_ALPHA = 77; // 30%
+	const bool raid = affiliation == Affiliation::RAID;
+	const Color top = member_color(affiliation, FILL_ALPHA);
+	const Color base = raid ? Color(FILL_ALPHA, 136, 136, 136) : Color(FILL_ALPHA, 29, 86, 185);
+	const LinearGradientBrush fill(PointF(X, 1.0f), PointF(X, 27.0f), top, base);
+	const Pen outline(OUTLINE_COLOR, 1.0f);
+	Graphics g(icon.get());
+	g.Clear(Color(0, 0, 0, 0));
+	g.ScaleTransform(2.0f, 2.0f);
+	g.SetSmoothingMode(SmoothingModeAntiAlias);
+
+	if (affiliation == Affiliation::SELF)
+	{
+		// Overlapping strokes build up the glow towards the silhouette.
+		constexpr BYTE GLOW_ALPHA[] = {8, 14, 24, 36, 54, 75, 101, 130};
+		float width = 9.0f;
+
+		for (const BYTE alpha : GLOW_ALPHA)
+		{
+			const Pen glow(Color(alpha, 255, 222, 54), width);
+			g.DrawPath(&glow, &shape);
+			width -= 1.0f;
+		}
+	}
+
+	// Keep the translucent fill independent of the halo beneath it.
+	g.SetCompositingMode(CompositingModeSourceCopy);
+	g.FillPath(&fill, &shape);
+	g.DrawPath(&outline, &shape);
+
+	return icon;
+}
+
+void cache_row_identity(OverlayAnimation::Row &row, const CasterKey &caster, int rank, const CombatSummary &summary, const FontFamily *family, Bitmap *const *icons, Bitmap *charge_icon, const Layout &layout, int density)
 {
 	const auto &stat = summary.casters.at(caster);
 	const auto named = summary.caster_names.find(caster);
 	const std::wstring name = named != summary.caster_names.end() ? utf8_to_wide(named->second) : L"#" + std::to_wstring(caster.entity_id);
 	const auto equipped = summary.caster_weapons.find(caster);
 	const WeaponPair weapons = equipped != summary.caster_weapons.end() ? equipped->second : WeaponPair{};
-	const OverlayAnimation::Identity identity{rank, name, stat.stale, weapons.first, weapons.second};
+	const OverlayAnimation::Identity identity{rank, name, stat.stale, weapons.first, weapons.second, stat.charge, stat.affiliation};
 	const int image_width = physical_extent(layout.bar_x(), density * 100);
 	const int image_height = ROW_HEIGHT * density;
 
@@ -2304,15 +2598,12 @@ void cache_row_identity(OverlayAnimation::Row &row, const CasterKey &caster, int
 		format.SetLineAlignment(StringAlignmentCenter);
 		format.SetAlignment(StringAlignmentCenter);
 
-		if (rank >= 1 && rank <= 3)
-		{
-			draw_icon(g, rank_icons[rank - 1], RANK_X + (RANK_W - RANK_ICON_SIZE) / 2, (ROW_HEIGHT - RANK_ICON_SIZE) / 2, RANK_ICON_SIZE);
-		} else
-		{
-			const auto rank_text = std::to_wstring(rank);
-			const float size = fit_bold_text(g, rank_text.c_str(), family, RANK_W);
-			draw_text_label(g, rank_text.c_str(), family, size, WHITE_TEXT, RectF(RANK_X, center_nudge(size), RANK_W, ROW_HEIGHT), &format);
-		}
+		const bool marked = stat.affiliation != Affiliation::UNKNOWN;
+		const auto rank_text = std::to_wstring(rank);
+		// Use the same two-digit reference for all ranks through 99, even without a silhouette.
+		const float size = fit_bold_text(g, rank < 100 ? L"10" : rank_text.c_str(), family, MEMBER_W);
+		const float rank_y = center_nudge(size) + (marked ? 3.0f : 0.0f);
+		draw_text_label(g, rank_text.c_str(), family, size, member_color(stat.affiliation), RectF(RANK_X, rank_y, RANK_W, ROW_HEIGHT), &format);
 
 		const Color role = role_color(role_for(weapons));
 		const int icon_y = (ROW_HEIGHT - WEAPON_ICON) / 2;
@@ -2327,6 +2618,7 @@ void cache_row_identity(OverlayAnimation::Row &row, const CasterKey &caster, int
 			draw_weapon_icon(g, icons[weapons.second], NAME_X + WEAPON_ICON + WEAPON_GAP, icon_y, role);
 		}
 
+		draw_icon(g, charge_icon, CHARGE_X, icon_y, WEAPON_ICON);
 		format.SetFormatFlags(StringFormatFlagsNoWrap);
 		format.SetAlignment(StringAlignmentNear);
 		format.SetTrimming(StringTrimmingEllipsisCharacter);
@@ -2439,38 +2731,28 @@ void Overlay::release_render_resources()
 	delete fonts;
 	fonts = nullptr;
 
+	const auto release_icon = [](Bitmap *&icon, IStream *&stream) {
+		delete icon;
+		icon = nullptr;
+
+		if (stream)
+		{
+			stream->Release();
+			stream = nullptr;
+		}
+	};
+
 	for (int id = 1; id <= MAX_WEAPON_ID; ++id)
 	{
-		delete weapon_icons[id];
-		weapon_icons[id] = nullptr;
-
-		if (weapon_streams[id])
-		{
-			weapon_streams[id]->Release();
-			weapon_streams[id] = nullptr;
-		}
+		release_icon(weapon_icons[id], weapon_streams[id]);
 	}
 
-	for (int index = 0; index < 3; ++index)
+	for (std::size_t index = 1; index < std::size(charge_icons); ++index)
 	{
-		delete rank_icons[index];
-		rank_icons[index] = nullptr;
-
-		if (rank_streams[index])
-		{
-			rank_streams[index]->Release();
-			rank_streams[index] = nullptr;
-		}
+		release_icon(charge_icons[index], charge_streams[index]);
 	}
 
-	delete skull_icon;
-	skull_icon = nullptr;
-
-	if (skull_stream)
-	{
-		skull_stream->Release();
-		skull_stream = nullptr;
-	}
+	release_icon(skull_icon, skull_stream);
 }
 
 void Overlay::release_render_target()
@@ -2548,13 +2830,15 @@ void Overlay::run()
 			}
 		}
 
-		for (int index = 0; index < 3; ++index)
-		{
-			rank_icons[index] = load_bitmap(load_resource(RANK_RESOURCE[index]), rank_streams[index]);
+		static_assert(std::size(CHARGE_RESOURCE) == CHARGE_ICON_COUNT);
 
-			if (!rank_icons[index] || rank_icons[index]->GetWidth() != 32 || rank_icons[index]->GetHeight() != 32)
+		for (std::size_t index = 1; index < std::size(CHARGE_RESOURCE); ++index)
+		{
+			charge_icons[index] = load_bitmap(load_resource(CHARGE_RESOURCE[index]), charge_streams[index]);
+
+			if (!charge_icons[index] || charge_icons[index]->GetWidth() != 32 || charge_icons[index]->GetHeight() != 32)
 			{
-				throw std::runtime_error("Embedded rank icon decode failed");
+				throw std::runtime_error("Embedded charge icon decode failed");
 			}
 		}
 
@@ -2721,6 +3005,7 @@ void Overlay::run()
 		pinned = load_locked();
 		mode.store(load_mode(), std::memory_order_relaxed);
 		include_periodic_damage = load_periodic_damage();
+		load_list_settings(sort_mode, player_filter);
 		window = CreateWindowExW(WINDOW_EX_STYLE, OVERLAY_WINDOW_CLASS, L"", WINDOW_STYLE, pos.x, pos.y, width, height, nullptr, nullptr, instance, this);
 
 		if (!window)
@@ -3237,19 +3522,14 @@ void Overlay::render_frame()
 		error.clear();
 	}
 
-	std::vector<CasterKey> order;
-	order.reserve(summary.casters.size());
+	const auto damage_order = casters_by_damage(summary);
+	const auto order = list_order(summary, damage_order, sort_mode, player_filter);
+	std::map<CasterKey, int> damage_ranks;
 
-	for (const auto &[caster, stat] : summary.casters)
+	for (std::size_t rank = 0; rank < damage_order.size(); ++rank)
 	{
-		order.push_back(caster);
+		damage_ranks.emplace(damage_order[rank], static_cast<int>(rank) + 1);
 	}
-
-	// Rank by total damage dealt, not DPS: a bursty player who died mid-fight
-	// still contributes less overall than a steady lower-DPS player.
-	std::sort(order.begin(), order.end(), [&](const CasterKey &a, const CasterKey &b) {
-		return summary.casters.at(a).damage > summary.casters.at(b).damage;
-	});
 
 	// A death-marker row sits between the target name and the HP bar. Its space
 	// is always reserved while combat is shown, so the HP bar and the list below
@@ -3273,7 +3553,9 @@ void Overlay::render_frame()
 	const std::wstring body = names_missing
 								  ? L"Имена и оружие игроков неизвестны.\nВступите в группу или перезайдите в подземелье."
 								  : utf8_to_wide(error);
-	const std::wstring message = overlay_message(body, include_periodic_damage && candidates >= 2, mode.load(std::memory_order_relaxed), recording, candidates > 12);
+	// Filtering the list does not change capture limitations for this fight.
+	const auto roster_size = error.empty() ? summary.casters.size() : 0;
+	const std::wstring message = overlay_message(body, include_periodic_damage && roster_size >= 2, mode.load(std::memory_order_relaxed), recording, roster_size > 12);
 
 	auto &visual = *animation;
 	const int message_height = measure_message_height(message, width);
@@ -3312,22 +3594,17 @@ void Overlay::render_frame()
 	}
 
 	// Damage-share outlines on the HP bar's empty portion: one unfilled segment per
-	// visible row, in list order (rank 1 = highest damage), coloured by that rank.
-	std::vector<std::pair<double, Color>> hp_segments;
+	// visible row, retaining damage order, positions and colours in every sort mode.
+	std::vector<DamageShareSegment> hp_segments;
 
 	if (summary.started && summary.has_target_hp && summary.target_max_hp > 0 && players > 0 && summary.total_damage > 0)
 	{
-		hp_segments.reserve(static_cast<std::size_t>(players));
-
-		for (int rank = 1; rank <= players; ++rank)
-		{
-			const CasterStat &stat = summary.casters.at(order[rank - 1]);
-			hp_segments.emplace_back(share_fraction(stat.damage, summary.total_damage), rank_color(rank));
-		}
+		hp_segments = hp_damage_segments(summary, damage_order, order, players);
 	}
 
 	const double now = animation_seconds();
 	const bool changed_damage_view = visual.include_periodic_damage != include_periodic_damage;
+	const bool changed_sort = visual.sort_mode != sort_mode;
 	const bool reset_animation = !summary.started || visual.target != summary.target_id || (!changed_damage_view && summary.total_damage < visual.last_damage);
 	const bool reset_rows = reset_animation || changed_damage_view;
 
@@ -3347,6 +3624,7 @@ void Overlay::render_frame()
 	visual.target = summary.target_id;
 	visual.last_damage = summary.total_damage;
 	visual.include_periodic_damage = include_periodic_damage;
+	visual.sort_mode = sort_mode;
 	visual.damage.set(static_cast<double>(summary.total_damage), now, NUMBER_SECONDS, reset_rows);
 	visual.healing.set(static_cast<double>(summary.total_healing), now, NUMBER_SECONDS, reset_animation);
 	visual.hp.set(static_cast<double>(summary.target_hp), now, NUMBER_SECONDS, reset_animation || summary.target_hp == 0);
@@ -3368,12 +3646,13 @@ void Overlay::render_frame()
 		row.position.set(rank * ROW_HEIGHT, now, ROW_MOVE_SECONDS);
 		row.damage.set(static_cast<double>(stat.damage), now, NUMBER_SECONDS, stat.stale || stat.stopped);
 		row.healing.set(static_cast<double>(stat.healing), now, NUMBER_SECONDS, stat.stale || stat.stopped);
-		row.dps.set(stat.dps, now, NUMBER_SECONDS, stat.stale || stat.stopped);
+		const bool damage_metric = sort_mode == SortMode::AUTO || sort_mode == SortMode::DPS;
+		row.metric.set(row_metric(stat, sort_mode), now, NUMBER_SECONDS, changed_sort || (damage_metric && (stat.stale || stat.stopped)));
 		row.damage_share.set(share_fraction(stat.damage, summary.total_damage), now, NUMBER_SECONDS);
-		update_dps_trend(row, stat.dps, now, stat.stale || stat.stopped);
-		transitioning = transitioning || row.position.active(now) || row.damage.active(now) || row.healing.active(now) || row.dps.active(now) || row.damage_share.active(now) || row.dps_trend.active(now);
+		update_dps_trend(row, stat.dps, now, changed_sort || !damage_metric || stat.stale || stat.stopped);
+		transitioning = transitioning || row.position.active(now) || row.damage.active(now) || row.healing.active(now) || row.metric.active(now) || row.damage_share.active(now) || row.dps_trend.active(now);
 		moving = moving || row.position.active(now);
-		cache_row_identity(row, key, rank + 1, summary, font_family, weapon_icons, rank_icons, layout, density);
+		cache_row_identity(row, key, rank + 1, summary, font_family, weapon_icons, charge_icons[static_cast<std::size_t>(stat.charge)], layout, density);
 	}
 
 	// Keep only visible identities; target history and hidden rows do not grow a cache.
@@ -3554,11 +3833,28 @@ void Overlay::render_frame()
 				const CasterStat &stat = summary.casters.at(caster);
 				auto &row = visual.rows.at(caster);
 				const float row_y = std::round(static_cast<float>(y + row.position.value(now)));
-				const Color player_color = rank_color(index + 1);
+				const Color player_color = rank_color(damage_ranks.at(caster));
 
 				if (const auto defense = summary.caster_defenses.find(caster); defense != summary.caster_defenses.end())
 				{
 					draw_defense_glass(g, row_y, defense->second, layout);
+				}
+
+				const double phase = ambient ? std::fmod(visual.ambient_time + static_cast<double>(caster.entity_id % 17) * 0.31, GLINT_PERIOD_SECONDS) : GLINT_PERIOD_SECONDS;
+
+				// Paint both the silhouette and its highlight behind the opaque rank.
+				if (stat.affiliation != Affiliation::UNKNOWN)
+				{
+					auto &icon = visual.member_icons[stat.affiliation];
+
+					if (!icon)
+					{
+						icon = make_member_icon(stat.affiliation);
+					}
+
+					constexpr int X = RANK_X + (RANK_W - ROW_HEIGHT) / 2;
+					draw_icon(g, icon.get(), X, static_cast<int>(row_y), ROW_HEIGHT);
+					draw_icon_glint(g, icon.get(), X, static_cast<int>(row_y), ROW_HEIGHT, phase, visual);
 				}
 
 				g.DrawImage(row.image.get(), 0, static_cast<int>(row_y), layout.bar_x(), ROW_HEIGHT);
@@ -3566,24 +3862,19 @@ void Overlay::render_frame()
 				CasterStat displayed = stat;
 				displayed.damage = animated_count(row.damage, stat.damage, now);
 				displayed.healing = animated_count(row.healing, stat.healing, now);
-				const double phase = ambient ? std::fmod(visual.ambient_time + static_cast<double>(caster.entity_id % 17) * 0.31, GLINT_PERIOD_SECONDS) : GLINT_PERIOD_SECONDS;
 				draw_contributions(g, font_family, displayed, displayed_damage, displayed_healing, player_color, row_y, visual.numbers, phase, row.damage_share.value(now), layout);
-				const auto dps_value = animated_count(row.dps, rounded_count(stat.dps), now);
-				visual.numbers.draw(g, compact_value(dps_value) + L"/s", font_family, dps_trend_color(row.dps_trend.value(now)), RectF(static_cast<float>(layout.dps_x()), row_y, DPS_W, ROW_HEIGHT), StringAlignmentFar);
+				const bool damage_metric = sort_mode == SortMode::AUTO || sort_mode == SortMode::DPS;
+				const Color metric_color = damage_metric ? dps_trend_color(row.dps_trend.value(now)) : sort_color(sort_mode);
+				visual.numbers.draw(g, metric_label(row.metric.value(now), sort_mode), font_family, metric_color, RectF(static_cast<float>(layout.dps_x()), row_y, DPS_W, ROW_HEIGHT), StringAlignmentFar);
 
 				if (ambient)
 				{
 					const auto &identity = row.identity;
 
-					if (identity.rank >= 1 && identity.rank <= 3)
-					{
-						const int rank_y = static_cast<int>(row_y) + (ROW_HEIGHT - RANK_ICON_SIZE) / 2;
-						draw_icon_glint(g, rank_icons[identity.rank - 1], RANK_X + (RANK_W - RANK_ICON_SIZE) / 2, rank_y, RANK_ICON_SIZE, phase, visual);
-					}
-
 					const int icon_y = static_cast<int>(row_y) + (ROW_HEIGHT - WEAPON_ICON) / 2;
 					draw_icon_glint(g, weapon_icons[identity.first_weapon], NAME_X, icon_y, WEAPON_ICON, phase, visual);
-					draw_icon_glint(g, weapon_icons[identity.second_weapon], NAME_X + WEAPON_ICON + WEAPON_GAP, icon_y, WEAPON_ICON, phase < 0.08 ? GLINT_PERIOD_SECONDS : phase - 0.08, visual);
+					draw_icon_glint(g, weapon_icons[identity.second_weapon], NAME_X + WEAPON_ICON + WEAPON_GAP, icon_y, WEAPON_ICON, phase - ICON_GLINT_DELAY, visual);
+					draw_icon_glint(g, charge_icons[static_cast<std::size_t>(identity.charge)], CHARGE_X, icon_y, WEAPON_ICON, phase - 2 * ICON_GLINT_DELAY, visual);
 				}
 			}
 
@@ -3633,6 +3924,8 @@ void Overlay::render_frame()
 		const RECT pin = pin_rect(width);
 		const RECT mode_btn = mode_rect(width);
 		const RECT dot = dot_rect(width);
+		const RECT sort = sort_rect(width);
+		const RECT filter = filter_rect(width);
 		const RECT close = close_rect(width);
 		const int rx = static_cast<int>(reset.left);
 		const int ry = static_cast<int>(reset.top);
@@ -3651,6 +3944,8 @@ void Overlay::render_frame()
 		draw_button_background(g, pin, ControlButton::PIN, visual, now);
 		draw_button_background(g, mode_btn, ControlButton::MODE, visual, now);
 		draw_button_background(g, dot, ControlButton::DOT, visual, now);
+		draw_button_background(g, sort, ControlButton::SORT, visual, now);
+		draw_button_background(g, filter, ControlButton::FILTER, visual, now);
 		draw_button_background(g, close, ControlButton::CLOSE, visual, now);
 
 		draw_reset_icon(g, rx, ry);
@@ -3660,7 +3955,7 @@ void Overlay::render_frame()
 		if (summary.reset_countdown > 0)
 		{
 			const float countdown_x = static_cast<float>(reset.right + BUTTON_GAP);
-			const int countdown_right = pinned ? dot.left : zoom_rect(width).left;
+			const int countdown_right = pinned ? sort.left : zoom_rect(width).left;
 			const RectF countdown_layout(countdown_x, BUTTON_ROW_TOP + center_nudge(TEXT_SIZE), static_cast<float>(countdown_right - BUTTON_GAP) - countdown_x, BUTTON);
 			draw_label(std::to_wstring(animated_count(visual.reset_countdown, summary.reset_countdown, now)).c_str(), Color(255, 236, 158, 74), countdown_layout, StringAlignmentNear);
 		}
@@ -3668,6 +3963,8 @@ void Overlay::render_frame()
 		draw_lock_icon(g, px, py, pinned);
 		draw_mode_icon(g, mx, my, this->mode.load(std::memory_order_relaxed));
 		draw_dot_icon(g, dx, dy, include_periodic_damage);
+		draw_button_label(g, font_family, sort, SORT_LABELS[static_cast<std::size_t>(sort_mode)], sort_color(sort_mode));
+		draw_button_label(g, font_family, filter, FILTER_LABELS[static_cast<std::size_t>(player_filter)], filter_color(player_filter));
 		draw_close_icon(g, cx, cy);
 
 		if (q_ripple)
@@ -3722,7 +4019,7 @@ void Overlay::render_frame()
 		header.resize(header_bytes);
 		std::memcpy(header.data(), dst, header.size());
 		std::memset(dst, 0, header.size());
-		const std::array buttons{screenshot_rect(), reset_rect(), dot_rect(width), mode_rect(width), pin_rect(width), close_rect(width)};
+		const auto buttons = header_buttons(width);
 
 		for (const RECT &logical_button : buttons)
 		{
@@ -3789,6 +4086,7 @@ void Overlay::render_frame()
 		ShowWindow(button_window, pinned ? SW_SHOWNOACTIVATE : SW_HIDE);
 	}
 
+	cycle_visible = show_cycle;
 	const bool show_cycle_popup = pinned && show_cycle;
 
 	if (show_cycle_popup != (IsWindowVisible(cycle_window) != FALSE))
@@ -3889,15 +4187,13 @@ LRESULT CALLBACK Overlay::wndproc(HWND hwnd, UINT message, WPARAM wparam, LPARAM
 				return HTCLIENT;
 			}
 
-			const RECT pin = pin_rect(width);
-			const RECT mode = mode_rect(width);
-			const RECT dot = dot_rect(width);
-			const RECT close = close_rect(width);
-			const RECT reset = reset_rect();
-			const RECT screenshot = screenshot_rect();
+			const auto buttons = header_buttons(width);
+			const bool on_button = std::any_of(buttons.begin(), buttons.end(), [&](const RECT &button) {
+				return PtInRect(&button, pt);
+			});
 			const RECT cycle = cycle_rect();
 
-			if (PtInRect(&pin, pt) || PtInRect(&mode, pt) || PtInRect(&dot, pt) || PtInRect(&close, pt) || PtInRect(&reset, pt) || PtInRect(&screenshot, pt) || PtInRect(&cycle, pt))
+			if (on_button || (self->cycle_visible && PtInRect(&cycle, pt)))
 			{
 				return HTCLIENT; // buttons: always clickable, never draggable
 			}
@@ -3928,6 +4224,7 @@ LRESULT CALLBACK Overlay::wndproc(HWND hwnd, UINT message, WPARAM wparam, LPARAM
 			}
 
 			break;
+		case WM_RBUTTONDOWN:
 		case WM_LBUTTONDOWN:
 		{
 			if (!self || !self->animation)
@@ -3935,20 +4232,52 @@ LRESULT CALLBACK Overlay::wndproc(HWND hwnd, UINT message, WPARAM wparam, LPARAM
 				return 0;
 			}
 
-			// The cycle-button popup receives only cycle clicks.
-			if (hwnd == self->cycle_window)
+			const POINT pointer{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+			const POINT pt = logical_point(pointer, self->zoom_percent);
+			const RECT cycle = cycle_rect();
+
+			if (self->cycle_visible && (hwnd == self->cycle_window || PtInRect(&cycle, pt)))
 			{
 				self->animation->press(ControlButton::CYCLE, animation_seconds());
-				self->request_cycle();
+				self->target_steps.fetch_add(message == WM_LBUTTONDOWN ? 1 : -1, std::memory_order_relaxed);
 				self->render();
 				return 0;
 			}
 
-			const POINT pointer{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
-			const POINT pt = logical_point(pointer, self->zoom_percent);
 			RECT client{};
 			GetClientRect(hwnd, &client);
 			const int width = logical_extent(client.right, self->zoom_percent);
+			const RECT sort = sort_rect(width);
+			const RECT filter = filter_rect(width);
+			const bool on_sort = PtInRect(&sort, pt);
+
+			if (on_sort || PtInRect(&filter, pt))
+			{
+				self->animation->press(on_sort ? ControlButton::SORT : ControlButton::FILTER, animation_seconds());
+				const auto cycle_mode = [message]<typename Mode>(Mode &mode) {
+					constexpr int count = static_cast<int>(Mode::COUNT);
+					const int step = message == WM_LBUTTONDOWN ? 1 : count - 1;
+					mode = static_cast<Mode>((static_cast<int>(mode) + step) % count);
+				};
+
+				if (on_sort)
+				{
+					cycle_mode(self->sort_mode);
+				} else
+				{
+					cycle_mode(self->player_filter);
+				}
+
+				save_list_settings(self->sort_mode, self->player_filter);
+				self->render();
+				return 0;
+			}
+
+			if (message == WM_RBUTTONDOWN)
+			{
+				return 0;
+			}
+
 			const RECT slider = zoom_rect(width);
 
 			if (!self->pinned && hwnd == self->window.load() && splitter_hit_test(self->splitter_rect, pt))
@@ -3980,15 +4309,6 @@ LRESULT CALLBACK Overlay::wndproc(HWND hwnd, UINT message, WPARAM wparam, LPARAM
 			const RECT close = close_rect(width);
 			const RECT reset = reset_rect();
 			const RECT screenshot = screenshot_rect();
-			const RECT cycle = cycle_rect();
-
-			if (PtInRect(&cycle, pt))
-			{
-				self->animation->press(ControlButton::CYCLE, animation_seconds());
-				self->request_cycle();
-				self->render();
-				return 0;
-			}
 
 			if (PtInRect(&screenshot, pt))
 			{

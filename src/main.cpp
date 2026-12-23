@@ -1375,12 +1375,7 @@ CaptureResult decode_connection(dps::PacketSource &source, const dps::Connection
 				previous = {};
 			}
 
-			// Target cycle: move the displayed target to the next one in the
-			// roster; damage/healing counting for all targets continues.
-			if (overlay.consumeCycle())
-			{
-				decoder.cycle_target();
-			}
+			decoder.cycle_target(overlay.consumeTargetSteps());
 
 			const auto summary = decoded ? decoder.summary(elapsed(start)) : dps::CombatSummary{};
 			overlay.update(summary.started ? summary : previous);

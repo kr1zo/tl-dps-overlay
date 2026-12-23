@@ -41,6 +41,26 @@ enum class CaptureMode
 	RawSocket,
 };
 
+enum class SortMode
+{
+	AUTO,
+	DPS,
+	HEAL,
+	CRITICAL,
+	HEAVY,
+	HITS,
+	COUNT,
+};
+
+enum class PlayerFilter
+{
+	ALL,
+	PARTY,
+	RAID,
+	NEUTRAL,
+	COUNT,
+};
+
 // window thread owns rendering. The capture thread publishes snapshots.
 class Overlay
 {
@@ -63,10 +83,10 @@ public:
 	{
 		return reset_requested.exchange(false, std::memory_order_acq_rel);
 	}
-	// consume the pending target-cycle from the window thread
-	bool consumeCycle()
+	// Clicks between capture updates accumulate in either direction.
+	int consumeTargetSteps()
 	{
-		return cycle_requested.exchange(false, std::memory_order_acq_rel);
+		return target_steps.exchange(0, std::memory_order_relaxed);
 	}
 	bool closed() const
 	{
@@ -104,19 +124,16 @@ private:
 	{
 		reset_requested.store(true, std::memory_order_relaxed);
 	}
-	void request_cycle()
-	{
-		cycle_requested.store(true, std::memory_order_relaxed);
-	}
 	static LRESULT CALLBACK wndproc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam);
 
 	std::atomic_bool stop_requested{false};
 	std::atomic_bool reset_requested{false};
-	std::atomic_bool cycle_requested{false};
+	std::atomic_int target_steps{0};
 	std::atomic<CaptureMode> mode{CaptureMode::Npcap};
 	std::atomic<HWND> window{nullptr};
 	HWND button_window = nullptr; // owned popup, used while locked
 	HWND cycle_window = nullptr;  // owned popup for the target-cycle button, used while locked
+	bool cycle_visible = false;
 	std::mutex mutex;
 	CombatSummary latest_summary;
 	std::chrono::steady_clock::time_point summary_updated_at;
@@ -126,7 +143,9 @@ private:
 	std::thread window_thread;
 	bool pinned = false;				 // unlocked by default; restored from settings in run()
 	bool include_periodic_damage = true; // presentation only, owned by the window thread
-	double close_after = 0.0;			 // window-thread deadline for the close button's feedback
+	SortMode sort_mode = SortMode::AUTO;
+	PlayerFilter player_filter = PlayerFilter::ALL;
+	double close_after = 0.0; // window-thread deadline for the close button's feedback
 	bool rendering = false;
 	int minimum_width = 0;
 	int minimum_logical_width = 0;
@@ -155,9 +174,10 @@ private:
 	// Equipped-weapon icons, indexed by WeaponType (index 0 unused).
 	Gdiplus::Bitmap *weapon_icons[MAX_WEAPON_ID + 1] = {};
 	IStream *weapon_streams[MAX_WEAPON_ID + 1] = {};
-	// Leaderboard badges for places 1..3, decoded once and owned by the window thread.
-	Gdiplus::Bitmap *rank_icons[3] = {};
-	IStream *rank_streams[3] = {};
+	// Charge::UNKNOWN keeps index zero empty.
+	static constexpr std::size_t CHARGE_ICON_COUNT = static_cast<std::size_t>(Charge::PLUS_15) + 1;
+	Gdiplus::Bitmap *charge_icons[CHARGE_ICON_COUNT] = {};
+	IStream *charge_streams[CHARGE_ICON_COUNT] = {};
 	// Shared skull asset for death labels with enough space for an icon.
 	Gdiplus::Bitmap *skull_icon = nullptr;
 	IStream *skull_stream = nullptr;

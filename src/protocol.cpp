@@ -27,6 +27,149 @@ std::uint64_t optional_nested_id(const std::vector<ProtoField> &fields, std::uin
 	return field && field->wire == 2 ? nestedFirstVarint(field->bytes).value_or(0) : 0;
 }
 
+std::vector<ProtoField> nested_fields(const std::vector<ProtoField> &fields, std::uint32_t number)
+{
+	const auto *field = findField(fields, number);
+	std::vector<ProtoField> result;
+
+	if (!field || field->wire != 2 || !parseProtobuf(field->bytes, result))
+	{
+		return {};
+	}
+
+	return result;
+}
+
+constexpr std::uint64_t CHARGE_SLOT = 50;
+
+Charge charge_type(std::uint64_t item)
+{
+	// Both templates were identified by switching the equipped stack in test3.
+	switch (item)
+	{
+		case 24200004:
+			return Charge::PLUS_10;
+		case 24200006:
+			return Charge::PLUS_15;
+		default:
+			return Charge::UNKNOWN;
+	}
+}
+
+std::optional<Charge> equipped_charge(const std::vector<ProtoField> &fields, std::uint32_t number)
+{
+	std::vector<ProtoField> slot;
+
+	for (const auto &field : fields)
+	{
+		if (field.number != number || field.wire != 2)
+		{
+			continue;
+		}
+
+		slot.clear();
+
+		if (parseProtobuf(field.bytes, slot) && optional_varint(slot, 1) == CHARGE_SLOT)
+		{
+			return charge_type(optional_varint(slot, 2));
+		}
+	}
+
+	return std::nullopt;
+}
+
+std::optional<Charge> charge_update(const std::vector<ProtoField> &equipment)
+{
+	// A replacement can list the slot in both the removed and equipped sets.
+	if (const auto charge = equipped_charge(equipment, 1))
+	{
+		return charge;
+	}
+
+	const auto *removed = findField(equipment, 2);
+
+	if (!removed || removed->wire != 2)
+	{
+		return std::nullopt;
+	}
+
+	std::size_t offset = 0;
+	bool cleared = false;
+
+	while (offset < removed->bytes.size())
+	{
+		std::uint64_t slot = 0;
+
+		if (!readVarint(removed->bytes, offset, slot))
+		{
+			return std::nullopt;
+		}
+
+		cleared = cleared || slot == CHARGE_SLOT;
+	}
+
+	return cleared ? std::optional{Charge::UNEQUIPPED} : std::nullopt;
+}
+
+std::uint64_t removed_stack_id(const std::vector<ProtoField> &inventory)
+{
+	const auto *removed = findField(inventory, 3);
+
+	if (!removed || removed->wire != 2)
+	{
+		return 0;
+	}
+
+	std::size_t offset = 0;
+	std::uint64_t stack_id = 0;
+
+	if (!readVarint(removed->bytes, offset, stack_id) || offset != removed->bytes.size())
+	{
+		return 0;
+	}
+
+	return stack_id;
+}
+
+std::optional<Charge> charge_from_stats(const std::vector<ProtoField> &stats, bool stack_removed = false)
+{
+	std::vector<ProtoField> stat;
+
+	for (const auto &field : stats)
+	{
+		if (field.number != 98 || field.wire != 2)
+		{
+			continue;
+		}
+
+		stat.clear();
+
+		if (!parseProtobuf(field.bytes, stat) || optional_varint(stat, 1) != 9)
+		{
+			continue;
+		}
+
+		// Deleting another item cannot clear charges without a matching stat reset.
+		if (stack_removed && !findField(stat, 4))
+		{
+			return Charge::UNEQUIPPED;
+		}
+
+		// Field 6 also includes temporary bonuses. Only field 4 tracks the equipment.
+		switch (optional_varint(stat, 4))
+		{
+			case 2000:
+				return Charge::PLUS_10;
+			case 3000:
+				return Charge::PLUS_15;
+			default:
+				return Charge::UNKNOWN;
+		}
+	}
+
+	return std::nullopt;
+}
+
 std::uint64_t effect_owner(const ProtoField &effect)
 {
 	std::vector<ProtoField> fields;
@@ -171,6 +314,7 @@ std::optional<DamageEvent> decodeDirect(std::span<const std::uint8_t> body)
 	DamageEvent event;
 	event.damage = damage ? halve(*damage) : 0;
 	event.has_damage = damage_field != nullptr;
+	event.heavy = optional_varint(fields, FIELD_HEAVY) != 0;
 
 	// These optional fields are presentation metadata, not damage validation.
 	event.cast_id = optional_varint(fields, 4);
@@ -405,7 +549,7 @@ bool isDefenseSkill(std::uint64_t skill_id)
 	}
 }
 
-std::optional<EntityHp> decodeEntityHp(std::span<const std::uint8_t> body)
+std::optional<EntityStats> decodeEntityStats(std::span<const std::uint8_t> body)
 {
 	std::vector<ProtoField> fields;
 
@@ -414,26 +558,35 @@ std::optional<EntityHp> decodeEntityHp(std::span<const std::uint8_t> body)
 		return std::nullopt;
 	}
 
-	const auto *entity = findField(fields, 1);
-	const auto *attributes = findField(fields, 2);
-	std::vector<ProtoField> stats;
+	EntityStats result;
+	result.entity_id = optional_varint(fields, 1);
+	const auto stats = nested_fields(fields, 2);
 
-	if (!entity || entity->wire != 0 || !entity->varint || !attributes || attributes->wire != 2 || !parseProtobuf(attributes->bytes, stats))
+	if (!result.entity_id || stats.empty())
 	{
 		return std::nullopt;
 	}
 
 	const auto hp = fieldScalar(findField(stats, 4));
 
-	if (!hp || (*hp & 1))
+	if (hp && !(*hp & 1))
 	{
-		return std::nullopt;
+		result.hp = halve(*hp);
 	}
 
-	return EntityHp{entity->varint, halve(*hp)};
+	const auto maximum = optional_nested_id(stats, 7);
+
+	if (maximum && !(maximum & 1) && (!hp || *hp <= maximum))
+	{
+		result.max_hp = halve(maximum);
+	}
+
+	result.charge = charge_update(nested_fields(stats, 11));
+
+	return result;
 }
 
-std::optional<EntityMaxHp> decodeEntityMaxHp(std::span<const std::uint8_t> body)
+std::optional<Charge> decodeLocalCharge(std::uint16_t opcode, std::span<const std::uint8_t> body)
 {
 	std::vector<ProtoField> fields;
 
@@ -442,41 +595,65 @@ std::optional<EntityMaxHp> decodeEntityMaxHp(std::span<const std::uint8_t> body)
 		return std::nullopt;
 	}
 
-	const auto *entity = findField(fields, 1);
-	const auto *attributes = findField(fields, 2);
-
-	if (!entity || entity->wire != 0 || !entity->varint || !attributes || attributes->wire != 2)
+	if (opcode == LOCAL_STATS_TAG)
 	{
-		return std::nullopt;
+		return charge_from_stats(nested_fields(fields, 1));
 	}
 
-	std::vector<ProtoField> stats;
-
-	if (!parseProtobuf(attributes->bytes, stats))
+	if (opcode == LOCAL_INVENTORY_TAG)
 	{
-		return std::nullopt;
+		return charge_from_stats(nested_fields(nested_fields(fields, 4), 6));
 	}
 
-	const auto *maximum = findField(stats, 7);
+	const auto change = nested_fields(fields, 15);
+	const auto equipment = nested_fields(change, 2);
 
-	if (!maximum || maximum->wire != 2)
+	if (opcode == LOCAL_UNEQUIP_TAG)
 	{
-		return std::nullopt;
+		const auto item = nested_fields(nested_fields(change, 1), 1);
+		const auto removed = removed_stack_id(equipment);
+
+		if (!removed || removed != optional_varint(item, 2) || charge_type(optional_varint(item, 1)) == Charge::UNKNOWN)
+		{
+			return std::nullopt;
+		}
+
+		return charge_from_stats(nested_fields(change, 6), true);
 	}
 
-	const auto max_hp = nestedFirstVarint(maximum->bytes);
+	const auto item = nested_fields(equipment, 1);
 
-	if (!max_hp || !*max_hp || (*max_hp & 1))
+	if (optional_varint(item, 3) == 2 && optional_varint(item, 4) == CHARGE_SLOT)
 	{
-		return std::nullopt;
+		return charge_type(optional_varint(item, 1));
 	}
 
-	if (const auto current_hp = fieldScalar(findField(stats, 4)); current_hp && *current_hp > *max_hp)
+	return charge_from_stats(nested_fields(change, 6));
+}
+
+ItemUse decodeItemUse(std::span<const std::uint8_t> body)
+{
+	std::vector<ProtoField> fields;
+
+	if (!parseProtobuf(body, fields))
 	{
-		return std::nullopt;
+		return ItemUse::OTHER;
 	}
 
-	return EntityMaxHp{entity->varint, halve(*max_hp)};
+	const auto use = nested_fields(fields, 1);
+	const auto inventory = nested_fields(use, 2);
+
+	// The last use removes the stack instead of reporting a remaining count of zero.
+	if (removed_stack_id(inventory) && charge_from_stats(nested_fields(use, 6), true) == Charge::UNEQUIPPED)
+	{
+		return ItemUse::LAST_CHARGE;
+	}
+
+	const auto stack = nested_fields(inventory, 2);
+	const auto change = nested_fields(stack, 2);
+
+	// The signed stack delta is a plain two's-complement varint.
+	return optional_varint(stack, 1) && optional_varint(change, 2) == std::numeric_limits<std::uint64_t>::max() ? ItemUse::SINGLE : ItemUse::OTHER;
 }
 
 std::optional<CharacterName> decodeLoginCharacter(std::span<const std::uint8_t> body)
@@ -533,6 +710,64 @@ std::optional<std::uint64_t> decodeLoginEntity(std::span<const std::uint8_t> bod
 	return effect_count >= 2 ? std::optional{entity_id} : std::nullopt;
 }
 
+RosterUpdate decodeRoster(std::uint16_t opcode, std::span<const std::uint8_t> body)
+{
+	std::vector<ProtoField> fields;
+
+	if (!parseProtobuf(body, fields))
+	{
+		return {};
+	}
+
+	RosterUpdate result;
+	std::uint32_t block_number = 1;
+
+	if (opcode == ROSTER_UPDATE_TAG)
+	{
+		result.party_id = optional_varint(fields, 1);
+		block_number = 2;
+	} else if (opcode == ROSTER_TAG_ALT || opcode == PARTY_JOIN_TAG)
+	{
+		// A party envelope adds one level above the usual member blocks.
+		auto party = nested_fields(fields, 1);
+		result.party_id = optional_varint(party, 1);
+
+		if (result.party_id)
+		{
+			result.leader_id = optional_varint(party, 3);
+			fields.swap(party);
+			block_number = opcode == ROSTER_TAG_ALT ? 5 : 2;
+		}
+	}
+
+	std::vector<ProtoField> block;
+
+	for (const auto &field : fields)
+	{
+		if (field.number != block_number || field.wire != 2)
+		{
+			continue;
+		}
+
+		block.clear();
+
+		if (!parseProtobuf(field.bytes, block))
+		{
+			continue;
+		}
+
+		for (const auto &member : block)
+		{
+			if (member.number == 1 && member.wire == 2)
+			{
+				result.profiles.push_back(member.bytes);
+			}
+		}
+	}
+
+	return result;
+}
+
 std::optional<VisibleEntity> decodeVisible(std::span<const std::uint8_t> body)
 {
 	std::vector<ProtoField> fields;
@@ -565,6 +800,7 @@ std::optional<VisibleEntity> decodeVisible(std::span<const std::uint8_t> body)
 	result.name.assign(name->bytes.begin(), name->bytes.end());
 	result.char_id = character->varint;
 	result.entity_id = entity->varint * 2;
+	result.charge = equipped_charge(fields, 21).value_or(Charge::UNKNOWN);
 
 	return result;
 }
@@ -657,11 +893,35 @@ std::optional<DeathEvent> decodeDeath(std::span<const std::uint8_t> body)
 	return event;
 }
 
-std::optional<std::uint64_t> decodeDespawn(std::span<const std::uint8_t> body)
+std::optional<std::uint64_t> decodeKillReport(std::span<const std::uint8_t> body)
 {
 	std::vector<ProtoField> fields;
 
 	if (!parseProtobuf(body, fields))
+	{
+		return std::nullopt;
+	}
+
+	// Require the victim, attacker, cast and effect. World objects also send
+	// abbreviated self-removal records with no combat cast.
+	const auto victim = optional_varint(fields, 1);
+	const auto attacker = optional_varint(fields, 2);
+
+	if (!victim || !attacker || victim == attacker || !optional_varint(fields, 3) || !optional_varint(fields, 4))
+	{
+		return std::nullopt;
+	}
+
+	return victim;
+}
+
+std::optional<std::uint64_t> decodeDespawn(std::span<const std::uint8_t> body)
+{
+	std::vector<ProtoField> fields;
+
+	// In test5 the four-field form {1: entity, 2: 1, 3: 2, 4: 1} occurs
+	// between hits of the same cast when the selected target changes.
+	if (!parseProtobuf(body, fields) || fields.size() != 2)
 	{
 		return std::nullopt;
 	}
@@ -674,8 +934,6 @@ std::optional<std::uint64_t> decodeDespawn(std::span<const std::uint8_t> body)
 		return std::nullopt;
 	}
 
-	// The same opcode also carries aggro updates ({1: entity, 2: other_entity,
-	// 3: value}); requiring the small state value 1 keeps only the removals.
 	if (!state || state->wire != 0 || state->varint != 1)
 	{
 		return std::nullopt;

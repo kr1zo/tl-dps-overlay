@@ -14,9 +14,9 @@ IDR_WEAPON_WAND RCDATA "weapon-7.png"
 IDR_WEAPON_SPEAR RCDATA "weapon-8.png"
 IDR_WEAPON_ORB RCDATA "weapon-9.png"
 
+IDR_CHARGE_EMPTY RCDATA "charge-0.png"
+IDR_CHARGE_10 RCDATA "charge-1.png"
+IDR_CHARGE_15 RCDATA "charge-2.png"
+
 IDR_SKULL RCDATA "skull.png"
 IDR_HP_LIQUID RCDATA "hp-liquid.png"
-
-IDR_RANK_GOLD RCDATA "rank-1.png"
-IDR_RANK_SILVER RCDATA "rank-2.png"
-IDR_RANK_BRONZE RCDATA "rank-3.png"
