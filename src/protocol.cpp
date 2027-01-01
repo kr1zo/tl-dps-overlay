@@ -1,6 +1,8 @@
 #include "protocol.h"
 
+#include <algorithm>
 #include <limits>
+#include <string_view>
 #include <vector>
 
 namespace dps
@@ -18,6 +20,30 @@ std::uint64_t optional_varint(const std::vector<ProtoField> &fields, std::uint32
 	const auto *field = findField(fields, number);
 
 	return field && field->wire == 0 ? field->varint : 0;
+}
+
+std::uint32_t skill_traits(const std::vector<ProtoField> &fields, std::uint32_t number)
+{
+	// Each byte is a zero-based trait UID. Unknown metadata cannot invalidate a hit.
+	std::uint32_t mask = 0;
+
+	for (const auto &field : fields)
+	{
+		if (field.number != number || field.wire != 2)
+		{
+			continue;
+		}
+
+		for (const auto uid : field.bytes)
+		{
+			if (uid < std::numeric_limits<std::uint32_t>::digits)
+			{
+				mask |= 1u << uid;
+			}
+		}
+	}
+
+	return mask;
 }
 
 std::uint64_t optional_nested_id(const std::vector<ProtoField> &fields, std::uint32_t number)
@@ -319,6 +345,7 @@ std::optional<DamageEvent> decodeDirect(std::span<const std::uint8_t> body)
 	// These optional fields are presentation metadata, not damage validation.
 	event.cast_id = optional_varint(fields, 4);
 	event.skill_id = optional_varint(fields, 15);
+	event.skill_traits = skill_traits(fields, 28);
 	event.defense_skill_id = optional_nested_id(fields, 25);
 	event.defense_cast_id = optional_nested_id(fields, 26);
 
@@ -407,9 +434,49 @@ std::optional<DotEvent> decodeDot(std::span<const std::uint8_t> body)
 	}
 
 	DotEvent event;
+	event.skill_id = optional_varint(fields, 7);
+	event.cast_id = optional_varint(fields, 5);
+	event.effect_id = optional_varint(fields, 1);
 	event.damage = halve(damage->varint);
 	event.caster_id = caster->varint;
 	event.target_id = target->varint;
+
+	return event;
+}
+
+std::optional<EffectEvent> decodeEffect(std::uint16_t opcode, std::span<const std::uint8_t> body)
+{
+	std::vector<ProtoField> fields;
+
+	if (!parseProtobuf(body, fields))
+	{
+		return std::nullopt;
+	}
+
+	// Duplicate ownership fields cannot safely identify a damage source.
+	const auto unique_id = [&](std::uint32_t number) {
+		const auto count = std::count_if(fields.begin(), fields.end(), [&](const auto &field) {
+			return field.number == number;
+		});
+
+		return count == 1 ? optional_varint(fields, number) : 0;
+	};
+
+	const bool update = opcode == EFFECT_UPDATE_TAG;
+	const bool remove = opcode == EFFECT_REMOVE_TAG;
+	EffectEvent event;
+	event.target_id = unique_id(update ? 7 : 4);
+	event.caster_id = unique_id(update ? 5 : 2);
+	event.effect_id = unique_id(update ? 4 : 1);
+	event.instance = unique_id(update ? 14 : (remove ? 5 : 10));
+	event.previous = update ? unique_id(13) : 0;
+	event.cast_id = unique_id(update ? 6 : 3);
+	event.skill_id = remove ? 0 : unique_id(update ? 16 : 12);
+
+	if (!event.target_id || !event.caster_id || !event.effect_id || !event.instance || (update && !event.previous))
+	{
+		return std::nullopt;
+	}
 
 	return event;
 }
@@ -446,6 +513,9 @@ std::optional<HealEvent> decodeHeal(std::span<const std::uint8_t> body)
 	event.amount = halve(amount->varint);
 	event.caster_id = caster->varint;
 	event.target_id = target->varint;
+	event.skill_id = optional_varint(fields, 10);
+	event.skill_traits = skill_traits(fields, 14);
+	event.effect_id = optional_varint(fields, 1);
 
 	return event;
 }
@@ -482,6 +552,8 @@ std::optional<HealEvent> decodeHot(std::span<const std::uint8_t> body)
 	event.amount = halve(amount->varint);
 	event.caster_id = caster->varint;
 	event.target_id = target->varint;
+	event.skill_id = optional_varint(fields, 5);
+	event.effect_id = optional_varint(fields, 1);
 
 	return event;
 }
@@ -572,6 +644,18 @@ std::optional<EntityStats> decodeEntityStats(std::span<const std::uint8_t> body)
 	if (hp && !(*hp & 1))
 	{
 		result.hp = halve(*hp);
+	}
+
+	if (const auto *rate = findField(stats, 5))
+	{
+		// Negative ZigZag values describe loss. A positive net rate cannot identify damage.
+		if (rate->wire == 2 && rate->bytes.empty())
+		{
+			result.loss_rate = 0;
+		} else if (const auto raw = fieldScalar(rate))
+		{
+			result.loss_rate = (*raw & 1) ? *raw / 2 + 1 : 0;
+		}
 	}
 
 	const auto maximum = optional_nested_id(stats, 7);
@@ -805,7 +889,7 @@ std::optional<VisibleEntity> decodeVisible(std::span<const std::uint8_t> body)
 	return result;
 }
 
-std::optional<EntityName> decodeEntityName(std::span<const std::uint8_t> body)
+std::optional<std::uint64_t> decodeNpcSpeaker(std::span<const std::uint8_t> body)
 {
 	std::vector<ProtoField> fields;
 
@@ -814,15 +898,10 @@ std::optional<EntityName> decodeEntityName(std::span<const std::uint8_t> body)
 		return std::nullopt;
 	}
 
-	const auto *id = findField(fields, ENTITY_NAME_ID_FIELD);
-	const auto *name = findField(fields, ENTITY_NAME_TEXT_FIELD);
+	const auto *id = findField(fields, DIALOGUE_SPEAKER_FIELD);
+	const auto *key = findField(fields, DIALOGUE_KEY_FIELD);
 
-	if (!id || id->wire != 2 || !name || name->wire != 2)
-	{
-		return std::nullopt;
-	}
-
-	if (!plausibleEntityName(name->bytes))
+	if (!id || id->wire != 2 || !key || key->wire != 2 || !plausibleEntityName(key->bytes))
 	{
 		return std::nullopt;
 	}
@@ -836,14 +915,10 @@ std::optional<EntityName> decodeEntityName(std::span<const std::uint8_t> body)
 		return std::nullopt;
 	}
 
-	EntityName result;
-	result.entity_id = entity;
-	result.name.assign(name->bytes.begin(), name->bytes.end());
-
-	return result;
+	return entity;
 }
 
-std::optional<std::uint64_t> decodeNpcSpawn(std::span<const std::uint8_t> body)
+std::optional<NpcSpawn> decodeNpcSpawn(std::span<const std::uint8_t> body)
 {
 	std::vector<ProtoField> fields;
 
@@ -861,7 +936,48 @@ std::optional<std::uint64_t> decodeNpcSpawn(std::span<const std::uint8_t> body)
 		return std::nullopt;
 	}
 
-	return entity->varint;
+	return NpcSpawn{entity->varint, npc_template->varint};
+}
+
+std::optional<std::uint64_t> decodeMechanism(std::span<const std::uint8_t> body)
+{
+	std::vector<ProtoField> fields;
+
+	if (!parseProtobuf(body, fields))
+	{
+		return std::nullopt;
+	}
+
+	for (const auto number : {1u, 2u, 3u})
+	{
+		if (std::count_if(fields.begin(), fields.end(), [&](const auto &field) {
+			return field.number == number;
+		}) != 1)
+		{
+			return std::nullopt;
+		}
+	}
+
+	const auto id = optional_varint(fields, 1);
+	const auto *name = findField(fields, 2);
+
+	if (!id || !name || name->wire != 2 || !plausibleEntityName(name->bytes) || !optional_varint(fields, 3))
+	{
+		return std::nullopt;
+	}
+
+	// Only field-object states observed with a mechanism type and a state.
+	// Field 6 can identify the player operating the object.
+	const std::string_view state(reinterpret_cast<const char *>(name->bytes.data()), name->bytes.size());
+
+	const auto separator = state.find('_', 4);
+
+	if (!state.starts_with("FOS_") || separator == std::string_view::npos || separator == 4 || state.back() == '_')
+	{
+		return std::nullopt;
+	}
+
+	return id;
 }
 
 std::optional<DeathEvent> decodeDeath(std::span<const std::uint8_t> body)

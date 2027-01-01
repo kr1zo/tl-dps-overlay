@@ -49,6 +49,7 @@ enum class SortMode
 	CRITICAL,
 	HEAVY,
 	HITS,
+	MAX_HIT,
 	COUNT,
 };
 
@@ -141,8 +142,7 @@ private:
 	std::string recording_error;
 	std::promise<void> ready_promise;
 	std::thread window_thread;
-	bool pinned = false;				 // unlocked by default; restored from settings in run()
-	bool include_periodic_damage = true; // presentation only, owned by the window thread
+	bool pinned = false; // unlocked by default; restored from settings in run()
 	SortMode sort_mode = SortMode::AUTO;
 	PlayerFilter player_filter = PlayerFilter::ALL;
 	double close_after = 0.0; // window-thread deadline for the close button's feedback

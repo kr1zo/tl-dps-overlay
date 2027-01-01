@@ -1,5 +1,6 @@
 #include "overlay.h"
 #include "animation.h"
+#include "skills.h"
 
 #include <objbase.h> // IStream (required before gdiplus.h)
 #include <gdiplus.h>
@@ -16,6 +17,8 @@
 #include <map>
 #include <memory>
 #include <limits>
+#include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -38,16 +41,22 @@ constexpr DWORD WINDOW_EX_STYLE = WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWIND
 constexpr int DEFAULT_WIDTH = 500;
 constexpr int MARGIN = 4;
 constexpr int ROW_HEIGHT = 30;
+constexpr int SKILL_HEIGHT = 19;
+constexpr int SKILL_GAP = 5;
 constexpr int LIST_BOTTOM_PADDING = 12;
 constexpr int BAR_H = 4;
 constexpr int BAR_LABEL_H = 18;
 constexpr int BAR_GAP = 2;
+constexpr int UNASSIGNED_HEIGHT = BAR_LABEL_H + BAR_H + BAR_GAP; // No healing bar for the remainder.
+constexpr float UNASSIGNED_TEXT_SIZE = 13.0f;
+constexpr double UNASSIGNED_MIN_SHARE = 0.01;
 constexpr float TEXT_SIZE = 15.0f;
 constexpr float DAMAGE_PERCENT_SIZE = TEXT_SIZE - 2.0f;
 constexpr UINT FAST_FRAME_MS = 33;
 constexpr UINT AMBIENT_FRAME_MS = 50;
 constexpr UINT IDLE_FRAME_MS = 100;
 constexpr double ROW_MOVE_SECONDS = 0.22;
+constexpr double SKILL_EXPAND_SECONDS = 0.48;
 constexpr double NUMBER_SECONDS = 0.18;
 // Keep the visual pace proportional when the result's visible lifetime changes.
 constexpr double DEFENSE_FLASH_SECONDS = DEFENSE_RESULT_SECONDS * 0.5;
@@ -87,6 +96,7 @@ const Color Q_INDICATOR_VIOLET(255, 205, 105, 255);
 const Color CONTROL_ON_GREEN(255, 95, 204, 138);
 const Color SORT_DPS_BLUE(255, 120, 175, 255);
 const Color SORT_CRITICAL_ORANGE(255, 255, 165, 80);
+const Color SORT_MAX_RED(255, 255, 92, 92);
 const Color PANEL_BACKGROUND(200, 16, 18, 22);
 const Color SPLITTER_COLOR(200, 136, 142, 148);
 
@@ -109,11 +119,13 @@ constexpr int FIXED_ROW_W = NAME_X + NAME_ICON_W + 2 * COLUMN_GAP + BAR_W + DPS_
 constexpr int DAMAGE_PERCENT_W = 40;	// minimum percentage cell; amounts share the remaining width
 constexpr float BAR_LABEL_INSET = 3.0f; // leave room for each value's outline
 
-// Screenshot/reset sit on the left; list controls, DoT, capture mode, lock and close on the right.
 constexpr int BUTTON = 20;
-constexpr std::array SORT_LABELS{L"УРОН", L"ДПС", L"ХПС", L"КРИТЫ", L"МОЩНЫЕ", L"УДАРЫ"};
+constexpr std::array SORT_LABELS{L"УРОН", L"ДПС", L"ХПС", L"КРИТЫ", L"МОЩНЫЕ", L"УДАРЫ", L"МАКС"};
+// SortMode values index saved settings, independently of the button cycle.
+constexpr std::array SORT_ORDER{SortMode::AUTO, SortMode::DPS, SortMode::HEAL, SortMode::CRITICAL, SortMode::HEAVY, SortMode::MAX_HIT, SortMode::HITS};
 constexpr std::array FILTER_LABELS{L"ВСЕ", L"ПАТИ", L"РЕЙД", L"НЕЙТРАЛЫ"};
 static_assert(SORT_LABELS.size() == static_cast<std::size_t>(SortMode::COUNT));
+static_assert(SORT_ORDER.size() == SORT_LABELS.size());
 static_assert(FILTER_LABELS.size() == static_cast<std::size_t>(PlayerFilter::COUNT));
 constexpr float CONTROL_GLYPH_SIZE = 12.0f;
 constexpr float CONTROL_STROKE = 2.0f;
@@ -123,11 +135,11 @@ constexpr int BUTTON_ROW_TOP = BUTTON_EDGE;
 
 enum class ControlButton
 {
+	EXPAND,
 	SCREENSHOT,
 	RESET,
 	SORT,
 	FILTER,
-	DOT,
 	MODE,
 	PIN,
 	CLOSE,
@@ -189,6 +201,18 @@ POINT logical_point(POINT physical, int zoom)
 	return POINT{static_cast<LONG>(std::floor(static_cast<double>(physical.x) * 100 / zoom)), static_cast<LONG>(std::floor(static_cast<double>(physical.y) * 100 / zoom))};
 }
 
+int skill_table_height(const CasterStat &stat)
+{
+	return stat.skills.empty() ? 0 : static_cast<int>(stat.skills.size()) * SKILL_HEIGHT + SKILL_GAP;
+}
+
+struct ContributionLabels
+{
+	RectF percent;
+	RectF damage;
+	RectF healing;
+};
+
 struct Layout
 {
 	int width;
@@ -212,6 +236,24 @@ struct Layout
 	int hp_right() const
 	{
 		return bar_x() + contribution_width;
+	}
+
+	ContributionLabels contribution_labels(float y, float height) const
+	{
+		const float scale = static_cast<float>(contribution_width) / BAR_W;
+		const float percent = DAMAGE_PERCENT_W * scale;
+		const float amount = (BAR_W - DAMAGE_PERCENT_W) * 0.5f * scale;
+		const float x = bar_x() + BAR_LABEL_INSET;
+
+		return {
+			RectF(x, y, percent - 2.0f * BAR_LABEL_INSET, height),
+			RectF(x + percent, y, amount - 2.0f * BAR_LABEL_INSET, height),
+			RectF(x + percent + amount, y, amount - 2.0f * BAR_LABEL_INSET, height)};
+	}
+
+	RectF metric_cell(float y, float height) const
+	{
+		return RectF(static_cast<float>(dps_x()), y, DPS_W, height);
 	}
 };
 
@@ -480,13 +522,6 @@ RECT mode_rect(int width)
 	return RECT{right - BUTTON, BUTTON_ROW_TOP, right, BUTTON_ROW_TOP + BUTTON};
 }
 
-RECT dot_rect(int width)
-{
-	const int right = mode_rect(width).left - BUTTON_GAP;
-
-	return RECT{right - BUTTON, BUTTON_ROW_TOP, right, BUTTON_ROW_TOP + BUTTON};
-}
-
 constexpr int label_button_width(const auto &labels)
 {
 	std::size_t longest = 0;
@@ -502,7 +537,7 @@ constexpr int label_button_width(const auto &labels)
 
 RECT filter_rect(int width)
 {
-	const int right = dot_rect(width).left - BUTTON_GAP;
+	const int right = mode_rect(width).left - BUTTON_GAP;
 	constexpr int button_width = label_button_width(FILTER_LABELS);
 
 	return RECT{right - button_width, BUTTON_ROW_TOP, right, BUTTON_ROW_TOP + BUTTON};
@@ -516,9 +551,16 @@ RECT sort_rect(int width)
 	return RECT{right - button_width, BUTTON_ROW_TOP, right, BUTTON_ROW_TOP + BUTTON};
 }
 
-RECT screenshot_rect()
+RECT expand_rect()
 {
 	return RECT{BUTTON_EDGE, BUTTON_ROW_TOP, BUTTON_EDGE + BUTTON, BUTTON_ROW_TOP + BUTTON};
+}
+
+RECT screenshot_rect()
+{
+	const int left = expand_rect().right + BUTTON_GAP;
+
+	return RECT{left, BUTTON_ROW_TOP, left + BUTTON, BUTTON_ROW_TOP + BUTTON};
 }
 
 RECT reset_rect()
@@ -530,7 +572,7 @@ RECT reset_rect()
 
 auto header_buttons(int width)
 {
-	return std::array{screenshot_rect(), reset_rect(), sort_rect(width), filter_rect(width), dot_rect(width), mode_rect(width), pin_rect(width), close_rect(width)};
+	return std::array{expand_rect(), screenshot_rect(), reset_rect(), sort_rect(width), filter_rect(width), mode_rect(width), pin_rect(width), close_rect(width)};
 }
 
 RECT zoom_rect(int width)
@@ -926,21 +968,57 @@ double share_fraction(std::uint64_t damage, std::uint64_t total)
 	return static_cast<double>(damage) / static_cast<double>(total);
 }
 
-double row_metric(const CasterStat &stat, SortMode mode)
+bool shows_dps(SortMode mode)
 {
+	return mode == SortMode::AUTO || mode == SortMode::DPS;
+}
+
+SortMode cycle_sort(SortMode current, bool next)
+{
+	const auto it = std::find(SORT_ORDER.begin(), SORT_ORDER.end(), current);
+	const auto index = static_cast<std::size_t>(it - SORT_ORDER.begin());
+	const auto step = next ? 1 : SORT_ORDER.size() - 1;
+
+	return SORT_ORDER[(index + step) % SORT_ORDER.size()];
+}
+
+double row_metric(const CasterStat &stat, SortMode mode, const SkillStat *skill = nullptr)
+{
+	const HitStats &attacks = skill ? skill->attacks : static_cast<const HitStats &>(stat);
+
 	switch (mode)
 	{
 		case SortMode::HEAL:
-			return stat.hps;
+			return skill ? static_cast<double>(skill->healing) / std::max(1.0, stat.healing_active_seconds) : stat.hps;
 		case SortMode::CRITICAL:
-			return stat.criticalPercent();
+			return attacks.criticalPercent();
 		case SortMode::HEAVY:
-			return stat.heavyPercent();
+			return attacks.heavyPercent();
 		case SortMode::HITS:
-			return static_cast<double>(stat.hits);
+			return static_cast<double>(attacks.hitCount());
+		case SortMode::MAX_HIT:
+			return static_cast<double>(attacks.peakHit());
 		default:
-			return stat.dps;
+			return skill ? static_cast<double>(skill->total()) / std::max(1.0, stat.active_seconds) : stat.dps;
 	}
+}
+
+void sort_skills(CasterStat &stat, SortMode mode)
+{
+	// All skills share the player's clocks. Damage order is already DPS order.
+	if (shows_dps(mode))
+	{
+		return;
+	}
+
+	std::stable_sort(stat.skills.begin(), stat.skills.end(), [&](const SkillStat &a, const SkillStat &b) {
+		if (mode == SortMode::MAX_HIT)
+		{
+			return a.attacks.peakHit() > b.attacks.peakHit();
+		}
+
+		return row_metric(stat, mode, &a) > row_metric(stat, mode, &b);
+	});
 }
 
 std::vector<CasterKey> casters_by_damage(const CombatSummary &summary)
@@ -992,6 +1070,11 @@ std::vector<CasterKey> list_order(const CombatSummary &summary, std::vector<Cast
 	{
 		// Equal metrics retain damage rank, then identity: no arbitrary row jitter.
 		std::stable_sort(order.begin(), order.end(), [&](const CasterKey &a, const CasterKey &b) {
+			if (mode == SortMode::MAX_HIT)
+			{
+				return summary.casters.at(a).peakHit() > summary.casters.at(b).peakHit();
+			}
+
 			return row_metric(summary.casters.at(a), mode) > row_metric(summary.casters.at(b), mode);
 		});
 	}
@@ -999,12 +1082,11 @@ std::vector<CasterKey> list_order(const CombatSummary &summary, std::vector<Cast
 	return order;
 }
 
-std::vector<DamageShareSegment> hp_damage_segments(const CombatSummary &summary, const std::vector<CasterKey> &damage_order, const std::vector<CasterKey> &list_order, int visible_rows)
+std::vector<DamageShareSegment> hp_damage_segments(const CombatSummary &summary, const std::vector<CasterKey> &damage_order, std::span<const CasterKey> visible)
 {
 	std::vector<DamageShareSegment> segments;
 	std::uint64_t accumulated_damage = 0;
 	int damage_rank = 0;
-	const auto visible_end = list_order.begin() + visible_rows;
 
 	for (const auto &key : damage_order)
 	{
@@ -1013,10 +1095,15 @@ std::vector<DamageShareSegment> hp_damage_segments(const CombatSummary &summary,
 		const auto start = accumulated_damage;
 		accumulated_damage += damage;
 
-		if (damage > 0 && std::find(list_order.begin(), visible_end, key) != visible_end)
+		if (damage > 0 && std::find(visible.begin(), visible.end(), key) != visible.end())
 		{
 			segments.push_back({share_fraction(start, summary.total_damage), share_fraction(accumulated_damage, summary.total_damage), rank_color(damage_rank)});
 		}
+	}
+
+	if (summary.unassigned_damage)
+	{
+		segments.push_back({share_fraction(accumulated_damage, summary.total_damage), 1.0, ERROR_TEXT});
 	}
 
 	return segments;
@@ -1034,6 +1121,8 @@ Color sort_color(SortMode mode)
 			return SORT_CRITICAL_ORANGE;
 		case SortMode::HEAVY:
 			return Q_INDICATOR_VIOLET;
+		case SortMode::MAX_HIT:
+			return SORT_MAX_RED;
 		case SortMode::HITS:
 			return WHITE_TEXT;
 		default:
@@ -1245,7 +1334,12 @@ void draw_defense_glass(Graphics &g, float row_y, const DefenseIndicator &indica
 	g.Restore(saved);
 }
 
-void draw_contributions(Graphics &g, const FontFamily *family, const CasterStat &stat, std::uint64_t total_damage, std::uint64_t total_healing, Color player_color, float row_y, NumericAtlas &numbers, double glint_phase, double damage_share, const Layout &layout)
+std::wstring damage_percentage(double share)
+{
+	return std::to_wstring(std::lround(share * 100.0)) + L'%';
+}
+
+void draw_contributions(Graphics &g, const FontFamily *family, const CasterStat &stat, std::uint64_t total_damage, std::uint64_t total_healing, Color player_color, float row_y, NumericAtlas &numbers, double glint_phase, double damage_share, const Layout &layout, float damage_size = TEXT_SIZE)
 {
 	const RectF damage_bar(static_cast<float>(layout.bar_x()), row_y + BAR_LABEL_H, static_cast<float>(layout.contribution_width), static_cast<float>(BAR_H));
 	const RectF heal_bar(damage_bar.X, damage_bar.Y + BAR_H + BAR_GAP, damage_bar.Width, damage_bar.Height);
@@ -1254,23 +1348,15 @@ void draw_contributions(Graphics &g, const FontFamily *family, const CasterStat 
 	draw_rounded_bar(g, damage_bar, BAR_CORNER_RADIUS, damage_fraction, player_color);
 	draw_bar_glint(g, damage_bar, damage_fraction, glint_phase);
 	const Color damage_text = lighten(player_color, DAMAGE_TEXT_LIGHTEN);
-	const float column_scale = static_cast<float>(layout.contribution_width) / BAR_W;
-	const float percent_width = DAMAGE_PERCENT_W * column_scale;
-	const float value_width = (BAR_W - DAMAGE_PERCENT_W) * 0.5f * column_scale;
-	const RectF percent_label(layout.bar_x() + BAR_LABEL_INSET, row_y, percent_width - 2.0f * BAR_LABEL_INSET, BAR_LABEL_H);
-	const RectF damage_label(layout.bar_x() + percent_width + BAR_LABEL_INSET, row_y, value_width - 2.0f * BAR_LABEL_INSET, BAR_LABEL_H);
-	const RectF healing_label(layout.bar_x() + value_width + percent_width + BAR_LABEL_INSET, row_y, value_width - 2.0f * BAR_LABEL_INSET, BAR_LABEL_H);
-
-	numbers.draw(g, compact_value(stat.damage), family, damage_text, damage_label, StringAlignmentNear);
-
-	const std::wstring damage_percentage = std::to_wstring(std::lround(damage_share * 100.0)) + L'%';
-	numbers.draw(g, damage_percentage, family, damage_text, percent_label, StringAlignmentNear, DAMAGE_PERCENT_SIZE);
+	const auto labels = layout.contribution_labels(row_y, BAR_LABEL_H);
+	numbers.draw(g, compact_value(stat.damage), family, damage_text, labels.damage, StringAlignmentNear, damage_size);
+	numbers.draw(g, damage_percentage(damage_share), family, damage_text, labels.percent, StringAlignmentNear, DAMAGE_PERCENT_SIZE);
 
 	if (stat.healing > 0)
 	{
 		draw_rounded_bar(g, heal_bar, BAR_CORNER_RADIUS, heal_fraction, HEAL_BAR_GREEN);
 		draw_bar_glint(g, heal_bar, heal_fraction, glint_phase < 0.08 ? GLINT_PERIOD_SECONDS : glint_phase - 0.08);
-		numbers.draw(g, compact_value(stat.healing), family, HEAL_TEXT_GREEN, healing_label, StringAlignmentFar);
+		numbers.draw(g, compact_value(stat.healing), family, HEAL_TEXT_GREEN, labels.healing, StringAlignmentFar);
 	}
 }
 
@@ -1294,7 +1380,7 @@ std::wstring utf8_to_wide(const std::string &text)
 	return result;
 }
 
-std::wstring overlay_message(const std::wstring &body, bool show_dot_warning, CaptureMode mode, const std::string &recording, bool large_scale)
+std::wstring overlay_message(const std::wstring &body, CaptureMode mode, const std::string &recording, bool large_scale)
 {
 	std::wstring message;
 	const auto append = [&](std::wstring_view text) {
@@ -1312,11 +1398,6 @@ std::wstring overlay_message(const std::wstring &body, bool show_dot_warning, Ca
 	};
 
 	// Mode notices are rebuilt every frame from the current view.
-	if (show_dot_warning)
-	{
-		append(L"Доты других игроков не учитываются.");
-	}
-
 	if (mode == CaptureMode::RawSocket)
 	{
 		append(L"Безопасный режим отключён.\nОверлей работает, но для безопасности вы можете сменить режим кнопкой со щитом вверху.");
@@ -1466,6 +1547,20 @@ void draw_cycle_icon(Graphics &g, int left, int top)
 	}, color);
 }
 
+void draw_expand_icon(Graphics &g, const RECT &button, bool expanded)
+{
+	const float x = (button.left + button.right) * 0.5f;
+	const float y = (button.top + button.bottom) * 0.5f;
+	const Pen stroke(expanded ? SORT_DPS_BLUE : WHITE_TEXT, 1.8f);
+
+	for (const float offset : {-2.5f, 2.5f})
+	{
+		const float top = y + offset - 2.0f;
+		const PointF points[] = {{x - 5, top}, {x, top + 4}, {x + 5, top}};
+		g.DrawLines(&stroke, points, 3);
+	}
+}
+
 void draw_mode_icon(Graphics &g, int left, int top, CaptureMode mode)
 {
 	const float cx = static_cast<float>(left) + BUTTON * 0.5f;
@@ -1490,36 +1585,6 @@ void draw_mode_icon(Graphics &g, int left, int top, CaptureMode mode)
 		const PointF check[] = {{cx - 2.5f, cy}, {cx - 0.5f, cy + 2.0f}, {cx + 2.5f, cy - 1.5f}};
 		const Pen tick(Color(255, 187, 240, 204), 1.2f);
 		g.DrawLines(&tick, check, 3);
-	}
-}
-
-void draw_dot_icon(Graphics &g, int left, int top, bool enabled)
-{
-	const float cx = static_cast<float>(left) + BUTTON * 0.5f;
-	const float cy = static_cast<float>(top) + BUTTON * 0.5f;
-	GraphicsPath flame;
-	flame.AddBezier(cx + 1.0f, cy - 8.0f, cx, cy - 4.5f, cx - 3.0f, cy - 2.5f, cx - 2.0f, cy - 0.5f);
-	flame.AddBezier(cx - 2.0f, cy - 0.5f, cx - 2.8f, cy - 0.7f, cx - 3.0f, cy - 1.8f, cx - 3.0f, cy - 3.0f);
-	flame.AddBezier(cx - 3.0f, cy - 3.0f, cx - 5.5f, cy + 1.5f, cx - 3.5f, cy + 5.5f, cx, cy + 5.5f);
-	flame.AddBezier(cx, cy + 5.5f, cx + 4.5f, cy + 5.5f, cx + 5.0f, cy + 0.5f, cx + 3.0f, cy - 2.5f);
-	flame.AddBezier(cx + 3.0f, cy - 2.5f, cx + 2.8f, cy - 0.5f, cx + 1.6f, cy - 1.3f, cx + 1.0f, cy - 8.0f);
-	flame.CloseFigure();
-	outlined_fill(g, [&](const SolidBrush &fill) {
-		g.FillPath(&fill, &flame);
-	}, enabled ? Color(255, 242, 130, 44) : Color(255, 65, 73, 82));
-
-	if (enabled)
-	{
-		GraphicsPath core;
-		core.AddBezier(cx + 0.5f, cy - 2.0f, cx + 0.5f, cy + 0.5f, cx - 2.0f, cy + 1.0f, cx - 1.5f, cy + 3.5f);
-		core.AddBezier(cx - 1.5f, cy + 3.5f, cx, cy + 6.0f, cx + 3.5f, cy + 3.0f, cx + 0.5f, cy - 2.0f);
-		core.CloseFigure();
-		const SolidBrush glow(Color(255, 255, 225, 125));
-		g.FillPath(&glow, &core);
-	} else
-	{
-		const Pen rim(Color(255, 135, 147, 159), 1.0f);
-		g.DrawPath(&rim, &flame);
 	}
 }
 
@@ -1895,14 +1960,14 @@ std::wstring settings_path()
 	return path;
 }
 
-// Optional trailing values keep older configs compatible: mode, DoT, size, zoom, column, sort, filter.
+// Optional trailing values keep older configs compatible: mode, reserved DoT field, size, zoom, column, sort, filter.
 struct Settings
 {
 	int x = 24;
 	int y = 24;
 	bool locked = false;
 	CaptureMode mode = CaptureMode::Npcap;
-	bool include_periodic_damage = true;
+	int reserved_dot = 0;
 	int width = DEFAULT_WIDTH;
 	int height = DEFAULT_HEIGHT;
 	int zoom = DEFAULT_ZOOM;
@@ -1941,12 +2006,12 @@ bool read_settings(Settings &settings)
 	}
 
 	buffer[read] = '\0';
-	int parsed_x = 0, parsed_y = 0, parsed_locked = 0, parsed_mode = 0, parsed_periodic = 1;
+	int parsed_x = 0, parsed_y = 0, parsed_locked = 0, parsed_mode = 0, parsed_dot = 0;
 	long long parsed_width = DEFAULT_WIDTH, parsed_height = DEFAULT_HEIGHT;
 	long long parsed_zoom = DEFAULT_ZOOM;
 	long long parsed_contribution_width = BAR_W;
 	long long parsed_sort = 0, parsed_filter = 0;
-	const int count = sscanf_s(buffer, "%d %d %d %d %d %lld %lld %lld %lld %lld %lld", &parsed_x, &parsed_y, &parsed_locked, &parsed_mode, &parsed_periodic, &parsed_width, &parsed_height, &parsed_zoom, &parsed_contribution_width, &parsed_sort, &parsed_filter);
+	const int count = sscanf_s(buffer, "%d %d %d %d %d %lld %lld %lld %lld %lld %lld", &parsed_x, &parsed_y, &parsed_locked, &parsed_mode, &parsed_dot, &parsed_width, &parsed_height, &parsed_zoom, &parsed_contribution_width, &parsed_sort, &parsed_filter);
 
 	if (count < 3)
 	{
@@ -1957,7 +2022,7 @@ bool read_settings(Settings &settings)
 	settings.y = parsed_y;
 	settings.locked = parsed_locked != 0;
 	settings.mode = (count >= 4 && parsed_mode == 1) ? CaptureMode::RawSocket : CaptureMode::Npcap;
-	settings.include_periodic_damage = count < 5 || parsed_periodic != 0;
+	settings.reserved_dot = parsed_dot;
 	settings.width = static_cast<int>(std::clamp(parsed_width, 1LL, static_cast<long long>(std::numeric_limits<int>::max())));
 	settings.height = static_cast<int>(std::clamp(parsed_height, 1LL, static_cast<long long>(std::numeric_limits<int>::max())));
 	settings.zoom = static_cast<int>(std::clamp(parsed_zoom, static_cast<long long>(MIN_ZOOM), static_cast<long long>(MAX_ZOOM)));
@@ -1987,7 +2052,7 @@ void write_settings(const Settings &settings)
 	}
 
 	char buffer[128];
-	const int length = std::snprintf(buffer, sizeof(buffer), "%d %d %d %d %d %d %d %d %d %d %d", settings.x, settings.y, settings.locked ? 1 : 0, settings.mode == CaptureMode::RawSocket ? 1 : 0, settings.include_periodic_damage ? 1 : 0, settings.width, settings.height, settings.zoom, settings.contribution_width, static_cast<int>(settings.sort), static_cast<int>(settings.filter));
+	const int length = std::snprintf(buffer, sizeof(buffer), "%d %d %d %d %d %d %d %d %d %d %d", settings.x, settings.y, settings.locked ? 1 : 0, settings.mode == CaptureMode::RawSocket ? 1 : 0, settings.reserved_dot, settings.width, settings.height, settings.zoom, settings.contribution_width, static_cast<int>(settings.sort), static_cast<int>(settings.filter));
 	DWORD written = 0;
 	WriteFile(file, buffer, static_cast<DWORD>(length), &written, nullptr);
 	CloseHandle(file);
@@ -2090,24 +2155,6 @@ void save_mode(CaptureMode mode)
 	write_settings(settings);
 }
 
-bool load_periodic_damage()
-{
-	std::lock_guard lock(settings_mutex);
-	Settings settings;
-	read_settings(settings);
-
-	return settings.include_periodic_damage;
-}
-
-void save_periodic_damage(bool enabled)
-{
-	std::lock_guard lock(settings_mutex);
-	Settings settings;
-	read_settings(settings);
-	settings.include_periodic_damage = enabled;
-	write_settings(settings);
-}
-
 void load_list_settings(SortMode &sort, PlayerFilter &filter)
 {
 	std::lock_guard lock(settings_mutex);
@@ -2206,7 +2253,103 @@ Gdiplus::Bitmap *load_bitmap(const std::vector<std::uint8_t> &bytes, IStream *&s
 	return bitmap;
 }
 
+std::unique_ptr<Bitmap> load_skill_icons()
+{
+	IStream *stream = nullptr;
+	std::unique_ptr<Bitmap> png(load_bitmap(load_resource(IDR_SKILL_ICONS), stream));
+
+	if (!png)
+	{
+		return {};
+	}
+
+	// Drawing even one cropped icon from the PNG converts the entire atlas.
+	// Match the frame format once and release the stream before rendering.
+	const Rect bounds(0, 0, png->GetWidth(), png->GetHeight());
+	std::unique_ptr<Bitmap> atlas(png->Clone(bounds, PixelFormat32bppPARGB));
+	png.reset();
+	stream->Release();
+
+	if (!atlas || atlas->GetLastStatus() != Ok)
+	{
+		return {};
+	}
+
+	return atlas;
+}
+
 } // namespace
+
+struct SkillExpansion
+{
+	std::vector<CasterKey> players;
+	std::optional<CasterKey> selected;
+	std::optional<CasterKey> shown;
+	AnimatedValue height;
+
+	void step(bool next)
+	{
+		const auto current = std::find(players.begin(), players.end(), selected);
+		const auto count = static_cast<int>(players.size());
+		const auto index = static_cast<int>(current - players.begin());
+		// The extra slot between last and first is the collapsed state.
+		const int slot = (index + (next ? 1 : count)) % (count + 1);
+
+		if (slot == count)
+		{
+			selected.reset();
+		} else
+		{
+			selected = players[slot];
+		}
+	}
+
+	void update(const CombatSummary &summary, std::span<const CasterKey> order, bool filter_changed, double now)
+	{
+		players.clear();
+
+		for (const auto &key : order)
+		{
+			if (!summary.casters.at(key).skills.empty())
+			{
+				players.push_back(key);
+			}
+		}
+
+		// A late profile replaces an anonymous key. Once known, follow the character
+		// even if the server assigns a new entity ID, never a new owner of the old ID.
+		if (selected && !summary.casters.contains(*selected))
+		{
+			const auto owner = std::find_if(summary.casters.begin(), summary.casters.end(), [&](const auto &entry) {
+				const auto &key = entry.first;
+
+				return selected->char_id ? key.char_id == selected->char_id : key.entity_id == selected->entity_id;
+			});
+
+			if (owner != summary.casters.end())
+			{
+				selected = owner->first;
+			}
+		}
+
+		const bool visible = selected && std::find(players.begin(), players.end(), selected) != players.end();
+
+		// A different target may temporarily lack this player. A filter exclusion closes the table.
+		if (!summary.started || (selected && !visible && (filter_changed || summary.casters.contains(*selected))))
+		{
+			selected.reset();
+		}
+
+		const auto current = visible ? selected : std::nullopt;
+
+		if (shown != current)
+		{
+			// Close immediately, including when switching mid-animation.
+			shown = current;
+			height.set(0, now, SKILL_EXPAND_SECONDS, true);
+		}
+	}
+};
 
 struct OverlayAnimation
 {
@@ -2229,16 +2372,34 @@ struct OverlayAnimation
 		bool operator==(const Identity &) const = default;
 	};
 
+	struct DpsTrend
+	{
+		AnimatedValue intensity;
+		double sampled_dps = 0.0;
+		double sampled_at = -1.0;
+	};
+
+	struct SkillNumbers
+	{
+		AnimatedValue total;
+		AnimatedValue healing;
+		AnimatedValue metric;
+		AnimatedValue share;
+		DpsTrend dps_trend;
+		double last_draw = 0.0;
+	};
+
 	struct Row
 	{
+		// Damage order can change between frames. Each skill keeps its own transition.
+		std::map<std::uint64_t, SkillNumbers> skills;
 		AnimatedValue position;
+		AnimatedValue skill_offset;
 		AnimatedValue damage;
 		AnimatedValue healing;
 		AnimatedValue metric;
 		AnimatedValue damage_share;
-		AnimatedValue dps_trend;
-		double sampled_dps = 0.0;
-		double dps_sampled_at = -1.0;
+		DpsTrend dps_trend;
 		Identity identity;
 		std::unique_ptr<Bitmap> image;
 	};
@@ -2253,12 +2414,16 @@ struct OverlayAnimation
 
 	std::map<Affiliation, std::unique_ptr<Bitmap>> member_icons;
 	std::map<Bitmap *, IconGlint> icon_glints;
+	std::map<std::uint16_t, IconGlint> skill_glints;
 	std::vector<std::uint8_t> button_pixels;
 	std::map<CasterKey, Row> rows;
 	NumericAtlas numbers;
+	std::unique_ptr<Bitmap> skill_icons;
 	std::wstring measured_message;
 	int message_width = 0;
 	int message_height = 0;
+	int unassigned_height = 0;
+	SkillExpansion expansion;
 	AnimatedValue hp;
 	AnimatedValue elapsed;
 	AnimatedValue reset_countdown;
@@ -2267,8 +2432,8 @@ struct OverlayAnimation
 	AnimatedValue healing;
 	std::uint64_t target = 0;
 	std::uint64_t last_damage = 0;
-	bool include_periodic_damage = true;
 	SortMode sort_mode = SortMode::AUTO;
+	PlayerFilter filter = PlayerFilter::ALL;
 	bool q_visible = false;
 	double q_started = 0.0;
 	double q_previous = 0.0;
@@ -2333,8 +2498,14 @@ std::uint64_t animated_count(const AnimatedValue &value, std::uint64_t exact, do
 	return value.active(now) ? rounded_count(value.value(now)) : exact;
 }
 
-std::wstring metric_label(double value, SortMode mode)
+std::wstring metric_label(double value, SortMode mode, std::uint64_t max_hit)
 {
+	// Never interpolate a maximum between snapshots.
+	if (mode == SortMode::MAX_HIT)
+	{
+		return compact_value(max_hit);
+	}
+
 	if (mode == SortMode::HEAVY || mode == SortMode::CRITICAL)
 	{
 		return std::format(L"{:.1f}%", value);
@@ -2348,18 +2519,18 @@ std::wstring metric_label(double value, SortMode mode)
 	return compact_value(rounded_count(value)) + L"/s";
 }
 
-void update_dps_trend(OverlayAnimation::Row &row, double dps, double now, bool inactive)
+void update_dps_trend(OverlayAnimation::DpsTrend &trend, double dps, double now, bool inactive)
 {
-	if (row.dps_sampled_at < 0.0 || inactive)
+	if (trend.sampled_at < 0.0 || inactive)
 	{
-		row.sampled_dps = dps;
-		row.dps_sampled_at = now;
-		row.dps_trend.set(0.0, now, DPS_COLOR_SECONDS, true);
+		trend.sampled_dps = dps;
+		trend.sampled_at = now;
+		trend.intensity.set(0.0, now, DPS_COLOR_SECONDS, true);
 
 		return;
 	}
 
-	const double elapsed = now - row.dps_sampled_at;
+	const double elapsed = now - trend.sampled_at;
 
 	if (elapsed < DPS_TREND_SAMPLE_SECONDS)
 	{
@@ -2367,12 +2538,12 @@ void update_dps_trend(OverlayAnimation::Row &row, double dps, double now, bool i
 	}
 
 	// Measure the raw counter over time, independently of animated number updates.
-	const double change = (dps - row.sampled_dps) / std::max(1.0, row.sampled_dps) / elapsed;
+	const double change = (dps - trend.sampled_dps) / std::max(1.0, trend.sampled_dps) / elapsed;
 	const double full_change = change > 0.0 ? DPS_FULL_RISE_CHANGE : DPS_FULL_FALL_CHANGE;
 	const double strength = std::clamp((std::abs(change) - DPS_STABLE_CHANGE) / (full_change - DPS_STABLE_CHANGE), 0.0, 1.0);
-	row.dps_trend.set(std::copysign(strength, change), now, DPS_COLOR_SECONDS);
-	row.sampled_dps = dps;
-	row.dps_sampled_at = now;
+	trend.intensity.set(std::copysign(strength, change), now, DPS_COLOR_SECONDS);
+	trend.sampled_dps = dps;
+	trend.sampled_at = now;
 }
 
 Color dps_trend_color(double trend)
@@ -2398,6 +2569,160 @@ Color dps_trend_color(double trend)
 	}
 
 	return blend(Color(255, 242, 182, 114), Color(255, 230, 96, 92), strength);
+}
+
+// Multiply the smooth highlight by the icon alpha, keeping transparent holes intact.
+void draw_icon_glint(Graphics &g, Bitmap *icon, const RectF &dest, double phase, OverlayAnimation &visual, std::uint16_t slot, const RectF &source)
+{
+	if (!icon || phase < 0.0 || phase >= GLINT_SWEEP_SECONDS)
+	{
+		return;
+	}
+
+	const int size = static_cast<int>(dest.Width);
+	auto &cache = slot ? visual.skill_glints[slot] : visual.icon_glints[icon];
+
+	if (!cache.image || cache.image->GetWidth() != static_cast<UINT>(size))
+	{
+		OverlayAnimation::IconGlint prepared;
+		prepared.pixels.assign(static_cast<std::size_t>(size) * size, 0);
+		prepared.image = std::make_unique<Bitmap>(size, size, size * 4, PixelFormat32bppPARGB, reinterpret_cast<BYTE *>(prepared.pixels.data()));
+
+		if (prepared.image->GetLastStatus() != Ok)
+		{
+			throw std::runtime_error("Icon glint bitmap allocation failed");
+		}
+
+		{
+			Graphics mask(prepared.image.get());
+
+			const RectF area(0, 0, dest.Width, dest.Height);
+			const auto status = slot ? mask.DrawImage(icon, area, source.X, source.Y, source.Width, source.Height, UnitPixel) : mask.DrawImage(icon, 0, 0, size, size);
+
+			if (status != Ok)
+			{
+				throw std::runtime_error("Icon glint mask rendering failed");
+			}
+		}
+
+		prepared.alpha.resize(prepared.pixels.size());
+
+		for (std::size_t i = 0; i < prepared.pixels.size(); ++i)
+		{
+			prepared.alpha[i] = static_cast<std::uint8_t>(prepared.pixels[i] >> 24);
+		}
+
+		// Publish only a complete mask; the old bitmap must release its buffer first.
+		cache.image.reset();
+		cache = std::move(prepared);
+	}
+
+	const double sweep = phase / GLINT_SWEEP_SECONDS * (size + 18) - 7.0;
+	const double sigma = size * 0.16;
+
+	for (int row = 0; row < size; ++row)
+	{
+		for (int column = 0; column < size; ++column)
+		{
+			const auto index = static_cast<std::size_t>(row) * size + column;
+			const double distance = (column + 0.5 - sweep + 9.0 * (row + 0.5) / size) / sigma;
+			const auto alpha = static_cast<std::uint32_t>(cache.alpha[index] * 0.45 * std::exp(-0.5 * distance * distance) + 0.5);
+			// White in premultiplied ARGB has the same value in all four channels.
+			cache.pixels[index] = alpha * 0x01010101u;
+		}
+	}
+
+	g.DrawImage(cache.image.get(), dest, 0.0f, 0.0f, dest.Width, dest.Height, UnitPixel);
+}
+
+void draw_icon_glint(Graphics &g, Bitmap *icon, int x, int y, int size, double phase, OverlayAnimation &visual)
+{
+	const float extent = static_cast<float>(size);
+	draw_icon_glint(g, icon, RectF(static_cast<float>(x), static_cast<float>(y), extent, extent), phase, visual, 0, {});
+}
+
+void draw_skill_table(Graphics &g, const FontFamily *family, OverlayAnimation &visual, double phase, const CasterStat &stat, OverlayAnimation::Row &row, double now, Color color, const Layout &layout, float top, int visible_skills, SortMode mode, bool changed_sort)
+{
+	auto &numbers = visual.numbers;
+	auto *icons = visual.skill_icons.get();
+	constexpr float BORDER_X = RANK_X + (RANK_W - 2) * 0.5f;
+	constexpr float ICON_X = BORDER_X + 7.0f;
+	constexpr float ICON_SIZE = 16.0f;
+	constexpr float NAME_LEFT = ICON_X + ICON_SIZE + ICON_NAME_GAP;
+	// Repeated edge pixels keep bicubic scaling from sampling adjacent skills.
+	constexpr int SPRITE = 32;
+	constexpr int PADDING = 2;
+	constexpr int TILE = SPRITE + 2 * PADDING;
+	const int columns = icons ? icons->GetWidth() / TILE : 0;
+	const int capacity = icons ? columns * (icons->GetHeight() / TILE) : 0;
+	constexpr float SIZE = 12.0f;
+	const float name_width = layout.bar_x() - COLUMN_GAP - NAME_LEFT;
+	const Color accent = lighten(color, DAMAGE_TEXT_LIGHTEN);
+	const bool damage_metric = shows_dps(mode);
+	const SolidBrush border(accent);
+	g.FillRectangle(&border, RectF(BORDER_X, top, 2.0f, static_cast<float>(visible_skills * SKILL_HEIGHT)));
+
+	StringFormat name_format(StringFormatFlagsNoWrap);
+	name_format.SetLineAlignment(StringAlignmentCenter);
+	name_format.SetTrimming(StringTrimmingEllipsisCharacter);
+
+	for (int i = 0; i < visible_skills; ++i)
+	{
+		const float line = top + i * SKILL_HEIGHT;
+		const auto &skill = stat.skills[i];
+		auto &values = row.skills[skill.id];
+		values.last_draw = now;
+		const bool snap = stat.stale || stat.stopped;
+		values.total.set(static_cast<double>(skill.total()), now, NUMBER_SECONDS, snap);
+		values.healing.set(static_cast<double>(skill.healing), now, NUMBER_SECONDS, snap);
+		const double metric = row_metric(stat, mode, &skill);
+		values.metric.set(metric, now, NUMBER_SECONDS, changed_sort || snap || mode == SortMode::MAX_HIT);
+		update_dps_trend(values.dps_trend, metric, now, changed_sort || !damage_metric || snap);
+		values.share.set(share_fraction(skill.total(), stat.damage), now, NUMBER_SECONDS, snap);
+		const RectF name_cell(NAME_LEFT, line, name_width, SKILL_HEIGHT);
+
+		const auto label = skillLabel(skill.variant.id, skill.variant.traits);
+
+		if (label.icon > 0 && label.icon <= capacity)
+		{
+			const int index = label.icon - 1;
+			const float x = static_cast<float>(index % columns * TILE + PADDING);
+			const float y = static_cast<float>(index / columns * TILE + PADDING);
+			const RectF dest(ICON_X, line + (SKILL_HEIGHT - ICON_SIZE) * 0.5f, ICON_SIZE, ICON_SIZE);
+			g.DrawImage(icons, dest, x, y, SPRITE, SPRITE, UnitPixel);
+
+			if (phase < GLINT_PERIOD_SECONDS)
+			{
+				const double delay = std::fmod(i * ICON_GLINT_DELAY, GLINT_PERIOD_SECONDS);
+				const double sweep = std::fmod(phase + GLINT_PERIOD_SECONDS - delay, GLINT_PERIOD_SECONDS);
+				draw_icon_glint(g, icons, dest, sweep, visual, label.icon, RectF(x, y, SPRITE, SPRITE));
+			}
+		}
+
+		if (const auto *name = skill.id ? label.name : L"Нет ID")
+		{
+			draw_text_label(g, name, family, SIZE, WHITE_TEXT, name_cell, &name_format);
+		} else
+		{
+			numbers.draw(g, std::to_wstring(skill.id), family, WHITE_TEXT, name_cell, StringAlignmentNear, SIZE);
+		}
+
+		const auto labels = layout.contribution_labels(line, SKILL_HEIGHT);
+
+		if (skill.total())
+		{
+			numbers.draw(g, damage_percentage(values.share.value(now)), family, accent, labels.percent, StringAlignmentNear, SIZE);
+			numbers.draw(g, compact_value(animated_count(values.total, skill.total(), now)), family, accent, labels.damage, StringAlignmentNear, SIZE);
+		}
+
+		if (skill.healing)
+		{
+			numbers.draw(g, compact_value(animated_count(values.healing, skill.healing, now)), family, HEAL_TEXT_GREEN, labels.healing, StringAlignmentFar, SIZE);
+		}
+
+		const Color metric_color = damage_metric ? dps_trend_color(values.dps_trend.intensity.value(now)) : sort_color(mode);
+		numbers.draw(g, metric_label(values.metric.value(now), mode, skill.attacks.peakHit()), family, metric_color, layout.metric_cell(line, SKILL_HEIGHT), StringAlignmentFar, SIZE);
+	}
 }
 
 void draw_liquid(Graphics &g, Bitmap *liquid, Bitmap *muted_liquid, const RectF &bar, float fraction, double now)
@@ -2437,66 +2762,6 @@ void draw_liquid(Graphics &g, Bitmap *liquid, Bitmap *muted_liquid, const RectF 
 	g.Restore(saved);
 	const Pen border(OUTLINE_COLOR, 1.0f);
 	g.DrawPath(&border, &shape);
-}
-
-// Multiply the smooth highlight by the icon alpha, keeping transparent holes intact.
-void draw_icon_glint(Graphics &g, Bitmap *icon, int x, int y, int size, double phase, OverlayAnimation &visual)
-{
-	if (!icon || phase < 0.0 || phase >= GLINT_SWEEP_SECONDS)
-	{
-		return;
-	}
-
-	auto &cache = visual.icon_glints[icon];
-
-	if (!cache.image || cache.image->GetWidth() != static_cast<UINT>(size))
-	{
-		OverlayAnimation::IconGlint prepared;
-		prepared.pixels.assign(static_cast<std::size_t>(size) * size, 0);
-		prepared.image = std::make_unique<Bitmap>(size, size, size * 4, PixelFormat32bppPARGB, reinterpret_cast<BYTE *>(prepared.pixels.data()));
-
-		if (prepared.image->GetLastStatus() != Ok)
-		{
-			throw std::runtime_error("Icon glint bitmap allocation failed");
-		}
-
-		{
-			Graphics mask(prepared.image.get());
-
-			if (mask.DrawImage(icon, 0, 0, size, size) != Ok)
-			{
-				throw std::runtime_error("Icon glint mask rendering failed");
-			}
-		}
-
-		prepared.alpha.resize(prepared.pixels.size());
-
-		for (std::size_t i = 0; i < prepared.pixels.size(); ++i)
-		{
-			prepared.alpha[i] = static_cast<std::uint8_t>(prepared.pixels[i] >> 24);
-		}
-
-		// Publish only a complete mask; the old bitmap must release its buffer first.
-		cache.image.reset();
-		cache = std::move(prepared);
-	}
-
-	const double sweep = phase / GLINT_SWEEP_SECONDS * (size + 18) - 7.0;
-	const double sigma = size * 0.16;
-
-	for (int row = 0; row < size; ++row)
-	{
-		for (int column = 0; column < size; ++column)
-		{
-			const auto index = static_cast<std::size_t>(row) * size + column;
-			const double distance = (column + 0.5 - sweep + 9.0 * (row + 0.5) / size) / sigma;
-			const auto alpha = static_cast<std::uint32_t>(cache.alpha[index] * 0.45 * std::exp(-0.5 * distance * distance) + 0.5);
-			// White in premultiplied ARGB has the same value in all four channels.
-			cache.pixels[index] = alpha * 0x01010101u;
-		}
-	}
-
-	g.DrawImage(cache.image.get(), x, y, size, size);
 }
 
 Color member_color(Affiliation affiliation, BYTE alpha = 255)
@@ -2861,6 +3126,7 @@ void Overlay::run()
 
 		// Window.
 		animation = std::make_unique<OverlayAnimation>();
+		animation->skill_icons = load_skill_icons();
 		std::unique_ptr<Bitmap> decoded_liquid(load_bitmap(load_resource(IDR_HP_LIQUID), animation->liquid_stream));
 
 		if (!decoded_liquid || decoded_liquid->GetWidth() != HP_TEXTURE_W || decoded_liquid->GetHeight() != HP_BAR_H * LIQUID_FRAMES)
@@ -3004,7 +3270,6 @@ void Overlay::run()
 		const int height = std::max(minimum_height, static_cast<int>(saved_size.cy));
 		pinned = load_locked();
 		mode.store(load_mode(), std::memory_order_relaxed);
-		include_periodic_damage = load_periodic_damage();
 		load_list_settings(sort_mode, player_filter);
 		window = CreateWindowExW(WINDOW_EX_STYLE, OVERLAY_WINDOW_CLASS, L"", WINDOW_STYLE, pos.x, pos.y, width, height, nullptr, nullptr, instance, this);
 
@@ -3373,7 +3638,7 @@ void Overlay::update_window_drag(POINT screen_point) noexcept
 			}
 
 			const int message_height = measure_message_height(animation->measured_message, logical_extent(width, zoom_percent));
-			minimum_height = physical_extent(HEADER_HEIGHT + std::max(minimum_message_height, message_height) + ROW_HEIGHT + LIST_BOTTOM_PADDING, zoom_percent);
+			minimum_height = physical_extent(HEADER_HEIGHT + std::max(minimum_message_height, message_height + animation->unassigned_height) + ROW_HEIGHT + LIST_BOTTOM_PADDING, zoom_percent);
 			height = static_cast<int>(std::clamp(bottom - top, static_cast<long long>(minimum_height), maximum));
 
 			if (from_top)
@@ -3495,7 +3760,7 @@ void Overlay::render_frame()
 	std::string recording;
 	{
 		std::lock_guard lock(mutex);
-		summary = latest_summary.damageView(include_periodic_damage);
+		summary = latest_summary;
 
 		// The snapshot and window refresh independently; age the countdown at draw time.
 		const double age = std::chrono::duration<double>(std::chrono::steady_clock::now() - summary_updated_at).count();
@@ -3555,15 +3820,53 @@ void Overlay::render_frame()
 								  : utf8_to_wide(error);
 	// Filtering the list does not change capture limitations for this fight.
 	const auto roster_size = error.empty() ? summary.casters.size() : 0;
-	const std::wstring message = overlay_message(body, include_periodic_damage && roster_size >= 2, mode.load(std::memory_order_relaxed), recording, roster_size > 12);
+	const std::wstring message = overlay_message(body, mode.load(std::memory_order_relaxed), recording, roster_size > 12);
 
 	auto &visual = *animation;
 	const int message_height = measure_message_height(message, width);
-
-	minimum_height = physical_extent(HEADER_HEIGHT + std::max(minimum_message_height, message_height) + ROW_HEIGHT + LIST_BOTTOM_PADDING, zoom_percent);
+	const double unassigned_share = error.empty() ? share_fraction(summary.unassigned_damage, summary.total_damage) : 0.0;
+	visual.unassigned_height = unassigned_share >= UNASSIGNED_MIN_SHARE ? UNASSIGNED_HEIGHT : 0;
+	minimum_height = physical_extent(HEADER_HEIGHT + std::max(minimum_message_height, message_height + visual.unassigned_height) + ROW_HEIGHT + LIST_BOTTOM_PADDING, zoom_percent);
 	const int pixel_height = std::max(minimum_height, static_cast<int>(client.bottom));
 	const int height = logical_extent(pixel_height, zoom_percent);
-	const int players = std::min(candidates, (height - content_top - message_height - LIST_BOTTOM_PADDING) / ROW_HEIGHT);
+	const double now = animation_seconds();
+	const bool changed_sort = visual.sort_mode != sort_mode;
+	const bool reset_animation = !summary.started || visual.target != summary.target_id || summary.total_damage < visual.last_damage;
+
+	if (reset_animation)
+	{
+		visual.rows.clear();
+		visual.q_visible = false;
+		visual.q_started = 0.0;
+		visual.q_previous = 0.0;
+	}
+
+	const int viewport = height - content_top - message_height - visual.unassigned_height - LIST_BOTTOM_PADDING;
+	auto &expansion = visual.expansion;
+	const auto previous = expansion.shown;
+	expansion.update(summary, order, visual.filter != player_filter, now);
+	visual.filter = player_filter;
+	const int table_rank = static_cast<int>(std::find(order.begin(), order.end(), expansion.shown) - order.begin());
+	const int room = std::max(0, viewport - (table_rank + 1) * ROW_HEIGHT);
+	const int full_height = expansion.shown ? skill_table_height(summary.casters.at(*expansion.shown)) : 0;
+	const bool truncated = full_height - SKILL_GAP > room;
+
+	if (expansion.shown)
+	{
+		sort_skills(summary.casters.at(*expansion.shown), sort_mode);
+	}
+
+	// Keep the slow end of the opening animation inside the visible area.
+	expansion.height.set(std::min(full_height, room), now, SKILL_EXPAND_SECONDS);
+	const int table_height = static_cast<int>(std::round(expansion.height.value(now)));
+	int end = 0;
+
+	while (end < candidates && (end + 1) * ROW_HEIGHT + (end > table_rank ? table_height : 0) <= viewport)
+	{
+		++end;
+	}
+
+	const auto visible = std::span(order).first(end);
 	splitter_rect = RECT{layout.bar_x() - COLUMN_GAP, std::max(HEADER_HEIGHT, content_top + message_height), layout.bar_x(), height - LIST_BOTTOM_PADDING};
 
 	// Resolve each death to its visible list rank and place its mark at the
@@ -3574,7 +3877,7 @@ void Overlay::render_frame()
 	{
 		std::map<CasterKey, int> rank_by_caster;
 
-		for (int rank = 1; rank <= players; ++rank)
+		for (int rank = 1; rank <= end; ++rank)
 		{
 			rank_by_caster.try_emplace(order[rank - 1], rank);
 		}
@@ -3597,69 +3900,50 @@ void Overlay::render_frame()
 	// visible row, retaining damage order, positions and colours in every sort mode.
 	std::vector<DamageShareSegment> hp_segments;
 
-	if (summary.started && summary.has_target_hp && summary.target_max_hp > 0 && players > 0 && summary.total_damage > 0)
+	if (summary.started && summary.has_target_hp && summary.target_max_hp > 0 && (!visible.empty() || unassigned_share > 0.0) && summary.total_damage > 0)
 	{
-		hp_segments = hp_damage_segments(summary, damage_order, order, players);
-	}
-
-	const double now = animation_seconds();
-	const bool changed_damage_view = visual.include_periodic_damage != include_periodic_damage;
-	const bool changed_sort = visual.sort_mode != sort_mode;
-	const bool reset_animation = !summary.started || visual.target != summary.target_id || (!changed_damage_view && summary.total_damage < visual.last_damage);
-	const bool reset_rows = reset_animation || changed_damage_view;
-
-	if (reset_rows)
-	{
-		// A different numerator is a new baseline, not a change in combat DPS.
-		visual.rows.clear();
-	}
-
-	if (reset_animation)
-	{
-		visual.q_visible = false;
-		visual.q_started = 0.0;
-		visual.q_previous = 0.0;
+		hp_segments = hp_damage_segments(summary, damage_order, visible);
 	}
 
 	visual.target = summary.target_id;
 	visual.last_damage = summary.total_damage;
-	visual.include_periodic_damage = include_periodic_damage;
 	visual.sort_mode = sort_mode;
-	visual.damage.set(static_cast<double>(summary.total_damage), now, NUMBER_SECONDS, reset_rows);
+	visual.damage.set(static_cast<double>(summary.total_damage), now, NUMBER_SECONDS, reset_animation);
 	visual.healing.set(static_cast<double>(summary.total_healing), now, NUMBER_SECONDS, reset_animation);
 	visual.hp.set(static_cast<double>(summary.target_hp), now, NUMBER_SECONDS, reset_animation || summary.target_hp == 0);
 	visual.elapsed.set(summary.elapsed, now, NUMBER_SECONDS, reset_animation);
 	visual.reset_countdown.set(summary.reset_countdown, now, NUMBER_SECONDS, reset_animation || !visual.countdown_visible || summary.reset_countdown == 0);
 	visual.countdown_visible = summary.reset_countdown > 0;
 	bool transitioning = visual.damage.active(now) || visual.healing.active(now) || visual.hp.active(now) || visual.elapsed.active(now) || visual.reset_countdown.active(now);
-	bool moving = false;
+	bool moving = expansion.height.active(now);
 
 	// Raster text caches must have enough pixels for the selected zoom.
 	const int density = (zoom_percent + 99) / 100;
 	visual.numbers.setDensity(density);
 
-	for (int rank = 0; rank < players; ++rank)
+	for (int rank = 0; rank < end; ++rank)
 	{
 		const CasterKey &key = order[rank];
 		const CasterStat &stat = summary.casters.at(key);
 		auto &row = visual.rows[key];
 		row.position.set(rank * ROW_HEIGHT, now, ROW_MOVE_SECONDS);
+		row.skill_offset.set(rank > table_rank ? 1.0 : 0.0, now, ROW_MOVE_SECONDS, previous != expansion.shown);
 		row.damage.set(static_cast<double>(stat.damage), now, NUMBER_SECONDS, stat.stale || stat.stopped);
 		row.healing.set(static_cast<double>(stat.healing), now, NUMBER_SECONDS, stat.stale || stat.stopped);
-		const bool damage_metric = sort_mode == SortMode::AUTO || sort_mode == SortMode::DPS;
-		row.metric.set(row_metric(stat, sort_mode), now, NUMBER_SECONDS, changed_sort || (damage_metric && (stat.stale || stat.stopped)));
+		const bool damage_metric = shows_dps(sort_mode);
+		row.metric.set(row_metric(stat, sort_mode), now, NUMBER_SECONDS, changed_sort || sort_mode == SortMode::MAX_HIT || (damage_metric && (stat.stale || stat.stopped)));
 		row.damage_share.set(share_fraction(stat.damage, summary.total_damage), now, NUMBER_SECONDS);
-		update_dps_trend(row, stat.dps, now, changed_sort || !damage_metric || stat.stale || stat.stopped);
-		transitioning = transitioning || row.position.active(now) || row.damage.active(now) || row.healing.active(now) || row.metric.active(now) || row.damage_share.active(now) || row.dps_trend.active(now);
-		moving = moving || row.position.active(now);
+		update_dps_trend(row.dps_trend, stat.dps, now, changed_sort || !damage_metric || stat.stale || stat.stopped);
+		transitioning = transitioning || row.position.active(now) || row.damage.active(now) || row.healing.active(now) || row.metric.active(now) || row.damage_share.active(now) || row.dps_trend.intensity.active(now);
+		moving = moving || row.position.active(now) || (table_height > 0 && row.skill_offset.active(now));
 		cache_row_identity(row, key, rank + 1, summary, font_family, weapon_icons, charge_icons[static_cast<std::size_t>(stat.charge)], layout, density);
 	}
 
 	// Keep only visible identities; target history and hidden rows do not grow a cache.
 	std::erase_if(visual.rows, [&](const auto &entry) {
-		return std::find(order.begin(), order.begin() + players, entry.first) == order.begin() + players;
+		return std::find(visible.begin(), visible.end(), entry.first) == visible.end();
 	});
-	const bool ambient = summary.started && (players > 0 || (summary.has_target_hp && summary.target_max_hp > 0));
+	const bool ambient = summary.started && (!visible.empty() || (summary.has_target_hp && summary.target_max_hp > 0));
 
 	if (ambient && visual.last_frame > 0.0)
 	{
@@ -3684,7 +3968,7 @@ void Overlay::render_frame()
 	const bool button_feedback = std::any_of(visual.button_pressed_at.begin(), visual.button_pressed_at.end(), [&](double pressed_at) {
 		return now - pressed_at < BUTTON_PRESS_SECONDS;
 	});
-	const bool defense_effect = std::any_of(order.begin(), order.begin() + players, [&](const CasterKey &key) {
+	const bool defense_effect = std::any_of(visible.begin(), visible.end(), [&](const CasterKey &key) {
 		const auto defense = summary.caster_defenses.find(key);
 
 		return defense != summary.caster_defenses.end() && defense->second.remaining > 0.0;
@@ -3749,7 +4033,6 @@ void Overlay::render_frame()
 
 		if (summary.started)
 		{
-			// The target name comes from 0x446f when that record was captured.
 			std::wstring target = L"—";
 
 			if (summary.target_id)
@@ -3805,11 +4088,25 @@ void Overlay::render_frame()
 			y += message_height;
 		}
 
-		if (players > 0)
+		if (visual.unassigned_height)
+		{
+			// This is a target-wide remainder, never a ranked or filterable player.
+			constexpr auto label = L"Неучтенный урон";
+			const float available = static_cast<float>(layout.name_width());
+			const float size = UNASSIGNED_TEXT_SIZE * std::min(1.0f, available / measure_label(g, label, font_family, UNASSIGNED_TEXT_SIZE));
+			draw_label(label, ERROR_TEXT, RectF(NAME_X, static_cast<float>(y) + center_nudge(size), available, UNASSIGNED_HEIGHT), StringAlignmentNear, size);
+
+			CasterStat remainder;
+			remainder.damage = summary.unassigned_damage;
+			draw_contributions(g, font_family, remainder, summary.total_damage, 0, ERROR_TEXT, static_cast<float>(y), visual.numbers, visual.ambient_time, unassigned_share, layout, UNASSIGNED_TEXT_SIZE);
+			y += visual.unassigned_height;
+		}
+
+		if (!visible.empty())
 		{
 			std::vector<int> paint_order;
 
-			for (int rank = 0; rank < players; ++rank)
+			for (int rank = 0; rank < end; ++rank)
 			{
 				paint_order.push_back(rank);
 			}
@@ -3832,15 +4129,31 @@ void Overlay::render_frame()
 				const CasterKey &caster = order[index];
 				const CasterStat &stat = summary.casters.at(caster);
 				auto &row = visual.rows.at(caster);
-				const float row_y = std::round(static_cast<float>(y + row.position.value(now)));
+				const float row_y = std::round(static_cast<float>(y + row.position.value(now) + table_height * row.skill_offset.value(now)));
 				const Color player_color = rank_color(damage_ranks.at(caster));
+
+				const double phase = ambient ? std::fmod(visual.ambient_time + static_cast<double>(caster.entity_id % 17) * 0.31, GLINT_PERIOD_SECONDS) : GLINT_PERIOD_SECONDS;
+
+				if (index == table_rank)
+				{
+					const int available = height - LIST_BOTTOM_PADDING - static_cast<int>(row_y) - ROW_HEIGHT;
+					const int lines = std::min(table_height, available) / SKILL_HEIGHT;
+					const int visible_skills = std::min(lines, static_cast<int>(stat.skills.size()));
+
+					if (visible_skills > 0)
+					{
+						draw_skill_table(g, font_family, visual, phase, stat, row, now, player_color, layout, row_y + ROW_HEIGHT, visible_skills, sort_mode, changed_sort);
+					}
+				}
+
+				std::erase_if(row.skills, [&](const auto &entry) {
+					return entry.second.last_draw != now;
+				});
 
 				if (const auto defense = summary.caster_defenses.find(caster); defense != summary.caster_defenses.end())
 				{
 					draw_defense_glass(g, row_y, defense->second, layout);
 				}
-
-				const double phase = ambient ? std::fmod(visual.ambient_time + static_cast<double>(caster.entity_id % 17) * 0.31, GLINT_PERIOD_SECONDS) : GLINT_PERIOD_SECONDS;
 
 				// Paint both the silhouette and its highlight behind the opaque rank.
 				if (stat.affiliation != Affiliation::UNKNOWN)
@@ -3859,13 +4172,13 @@ void Overlay::render_frame()
 
 				g.DrawImage(row.image.get(), 0, static_cast<int>(row_y), layout.bar_x(), ROW_HEIGHT);
 
-				CasterStat displayed = stat;
+				CasterStat displayed;
 				displayed.damage = animated_count(row.damage, stat.damage, now);
 				displayed.healing = animated_count(row.healing, stat.healing, now);
 				draw_contributions(g, font_family, displayed, displayed_damage, displayed_healing, player_color, row_y, visual.numbers, phase, row.damage_share.value(now), layout);
-				const bool damage_metric = sort_mode == SortMode::AUTO || sort_mode == SortMode::DPS;
-				const Color metric_color = damage_metric ? dps_trend_color(row.dps_trend.value(now)) : sort_color(sort_mode);
-				visual.numbers.draw(g, metric_label(row.metric.value(now), sort_mode), font_family, metric_color, RectF(static_cast<float>(layout.dps_x()), row_y, DPS_W, ROW_HEIGHT), StringAlignmentFar);
+				const bool damage_metric = shows_dps(sort_mode);
+				const Color metric_color = damage_metric ? dps_trend_color(row.dps_trend.intensity.value(now)) : sort_color(sort_mode);
+				visual.numbers.draw(g, metric_label(row.metric.value(now), sort_mode, stat.peakHit()), font_family, metric_color, layout.metric_cell(row_y, ROW_HEIGHT), StringAlignmentFar);
 
 				if (ambient)
 				{
@@ -3881,7 +4194,7 @@ void Overlay::render_frame()
 			g.Restore(saved);
 		}
 
-		if (candidates > players)
+		if (candidates > end || truncated)
 		{
 			const SolidBrush dots(WHITE_TEXT);
 			const SolidBrush outline(OUTLINE_COLOR);
@@ -3901,16 +4214,16 @@ void Overlay::render_frame()
 
 		if (!pinned)
 		{
-			bool visible = splitter_dragging;
+			bool show_splitter = splitter_dragging;
 			POINT pointer{};
 
 			// Poll with the frame so leaving the client or covering the window cannot leave a stale highlight.
-			if (!visible && GetCursorPos(&pointer) && WindowFromPoint(pointer) == hwnd && ScreenToClient(hwnd, &pointer))
+			if (!show_splitter && GetCursorPos(&pointer) && WindowFromPoint(pointer) == hwnd && ScreenToClient(hwnd, &pointer))
 			{
-				visible = splitter_hit_test(splitter_rect, logical_point(pointer, zoom_percent));
+				show_splitter = splitter_hit_test(splitter_rect, logical_point(pointer, zoom_percent));
 			}
 
-			if (visible)
+			if (show_splitter)
 			{
 				const SolidBrush divider(SPLITTER_COLOR);
 				const int left = splitter_rect.left + (COLUMN_GAP - SPLITTER_WIDTH) / 2;
@@ -3918,12 +4231,11 @@ void Overlay::render_frame()
 			}
 		}
 
-		// Screenshot/reset/countdown on the left; capture mode, lock and close on the right.
+		const RECT expand = expand_rect();
 		const RECT screenshot = screenshot_rect();
 		const RECT reset = reset_rect();
 		const RECT pin = pin_rect(width);
 		const RECT mode_btn = mode_rect(width);
-		const RECT dot = dot_rect(width);
 		const RECT sort = sort_rect(width);
 		const RECT filter = filter_rect(width);
 		const RECT close = close_rect(width);
@@ -3935,15 +4247,13 @@ void Overlay::render_frame()
 		const int py = static_cast<int>(pin.top);
 		const int mx = static_cast<int>(mode_btn.left);
 		const int my = static_cast<int>(mode_btn.top);
-		const int dx = static_cast<int>(dot.left);
-		const int dy = static_cast<int>(dot.top);
 		const int cx = static_cast<int>(close.left);
 		const int cy = static_cast<int>(close.top);
 		draw_button_background(g, reset, ControlButton::RESET, visual, now);
 		draw_button_background(g, screenshot, ControlButton::SCREENSHOT, visual, now);
 		draw_button_background(g, pin, ControlButton::PIN, visual, now);
 		draw_button_background(g, mode_btn, ControlButton::MODE, visual, now);
-		draw_button_background(g, dot, ControlButton::DOT, visual, now);
+		draw_button_background(g, expand, ControlButton::EXPAND, visual, now);
 		draw_button_background(g, sort, ControlButton::SORT, visual, now);
 		draw_button_background(g, filter, ControlButton::FILTER, visual, now);
 		draw_button_background(g, close, ControlButton::CLOSE, visual, now);
@@ -3962,7 +4272,7 @@ void Overlay::render_frame()
 
 		draw_lock_icon(g, px, py, pinned);
 		draw_mode_icon(g, mx, my, this->mode.load(std::memory_order_relaxed));
-		draw_dot_icon(g, dx, dy, include_periodic_damage);
+		draw_expand_icon(g, expand, expansion.shown.has_value());
 		draw_button_label(g, font_family, sort, SORT_LABELS[static_cast<std::size_t>(sort_mode)], sort_color(sort_mode));
 		draw_button_label(g, font_family, filter, FILTER_LABELS[static_cast<std::size_t>(player_filter)], filter_color(player_filter));
 		draw_close_icon(g, cx, cy);
@@ -4247,6 +4557,19 @@ LRESULT CALLBACK Overlay::wndproc(HWND hwnd, UINT message, WPARAM wparam, LPARAM
 			RECT client{};
 			GetClientRect(hwnd, &client);
 			const int width = logical_extent(client.right, self->zoom_percent);
+			const RECT expand = expand_rect();
+
+			if (PtInRect(&expand, pt))
+			{
+				auto &visual = *self->animation;
+				visual.press(ControlButton::EXPAND, animation_seconds());
+
+				visual.expansion.step(message == WM_LBUTTONDOWN);
+				self->render();
+
+				return 0;
+			}
+
 			const RECT sort = sort_rect(width);
 			const RECT filter = filter_rect(width);
 			const bool on_sort = PtInRect(&sort, pt);
@@ -4254,18 +4577,16 @@ LRESULT CALLBACK Overlay::wndproc(HWND hwnd, UINT message, WPARAM wparam, LPARAM
 			if (on_sort || PtInRect(&filter, pt))
 			{
 				self->animation->press(on_sort ? ControlButton::SORT : ControlButton::FILTER, animation_seconds());
-				const auto cycle_mode = [message]<typename Mode>(Mode &mode) {
-					constexpr int count = static_cast<int>(Mode::COUNT);
-					const int step = message == WM_LBUTTONDOWN ? 1 : count - 1;
-					mode = static_cast<Mode>((static_cast<int>(mode) + step) % count);
-				};
+				const bool next = message == WM_LBUTTONDOWN;
 
 				if (on_sort)
 				{
-					cycle_mode(self->sort_mode);
+					self->sort_mode = cycle_sort(self->sort_mode, next);
 				} else
 				{
-					cycle_mode(self->player_filter);
+					constexpr int count = static_cast<int>(PlayerFilter::COUNT);
+					const int step = next ? 1 : count - 1;
+					self->player_filter = static_cast<PlayerFilter>((static_cast<int>(self->player_filter) + step) % count);
 				}
 
 				save_list_settings(self->sort_mode, self->player_filter);
@@ -4305,7 +4626,6 @@ LRESULT CALLBACK Overlay::wndproc(HWND hwnd, UINT message, WPARAM wparam, LPARAM
 
 			const RECT pin = pin_rect(width);
 			const RECT mode = mode_rect(width);
-			const RECT dot = dot_rect(width);
 			const RECT close = close_rect(width);
 			const RECT reset = reset_rect();
 			const RECT screenshot = screenshot_rect();
@@ -4327,15 +4647,6 @@ LRESULT CALLBACK Overlay::wndproc(HWND hwnd, UINT message, WPARAM wparam, LPARAM
 			{
 				self->animation->press(ControlButton::RESET, animation_seconds());
 				self->request_reset();
-				self->render();
-				return 0;
-			}
-
-			if (PtInRect(&dot, pt))
-			{
-				self->animation->press(ControlButton::DOT, animation_seconds());
-				self->include_periodic_damage = !self->include_periodic_damage;
-				save_periodic_damage(self->include_periodic_damage);
 				self->render();
 				return 0;
 			}

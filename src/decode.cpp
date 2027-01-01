@@ -1,4 +1,6 @@
 #include "decode.h"
+#include "npc_names.h"
+#include "skills.h"
 
 #include <algorithm>
 #include <cmath>
@@ -42,21 +44,105 @@ void stop_caster_clock(CasterStat &stat, double seconds)
 	stat.clock_running = false;
 }
 
-double direct_hit_percent(const CasterStat &stat, std::uint64_t count)
+double direct_hit_percent(const HitStats &stat, std::uint64_t count)
 {
 	const auto direct_hits = stat.hits - stat.periodic_hits;
 
 	return direct_hits ? 100.0 * static_cast<double>(count) / static_cast<double>(direct_hits) : 0.0;
 }
 
+// HP loss accrues continuously, even between ticks. Keep the peak independent of tick scheduling.
+std::uint64_t estimated_dot_peak(const DotRecovery::SkillEstimate &skill, std::uint64_t credited, double scale)
+{
+	const auto bounded = [credited](double value) {
+		const double count = std::max(1.0, std::round(value));
+
+		return count >= static_cast<double>(credited) ? credited : static_cast<std::uint64_t>(count);
+	};
+	const auto ticks = bounded(skill.periods);
+	const auto minimum_peak = credited / ticks + (credited % ticks != 0);
+	const auto maximum_peak = credited - ticks + 1;
+
+	return std::clamp(bounded(skill.max_tick * scale), minimum_peak, maximum_peak);
+}
+
+SkillStat &skill_row(std::vector<SkillStat> &skills, std::uint64_t skill_id, SkillUse use)
+{
+	// Bound distinct IDs independently of the hit history. Preserve the sum
+	// in the unknown row even if a future protocol changes the ID field.
+	constexpr std::size_t MAX_SKILLS = 256;
+	const auto find_skill = [&](std::uint64_t id) {
+		return std::find_if(skills.begin(), skills.end(), [&](const auto &row) {
+			return row.id == id;
+		});
+	};
+	auto id = skillGroup(skill_id);
+	auto found = find_skill(id);
+
+	if (found == skills.end() && skills.size() >= MAX_SKILLS && id)
+	{
+		id = 0;
+		found = find_skill(id);
+	}
+
+	auto &row = found != skills.end() ? *found : skills.emplace_back(SkillStat{id});
+	auto &last = row.variant;
+
+	// A continuation may omit the traits carried by the opening hit.
+	if (use.order && !use.traits && use.id != id && !identifiesSpecialization(use.id))
+	{
+		use.order = 0;
+	}
+
+	// Unconfirmed stages and ticks can only fill an empty label.
+	if (id && (!last.id || use.order > last.order))
+	{
+		last = use;
+		last.id = use.id ? use.id : skill_id;
+	}
+
+	return row;
+}
+
 } // namespace
 
-double CasterStat::heavyPercent() const
+void CasterStat::addSkill(const SkillStat &skill)
+{
+	auto &row = skill_row(skills, skill.id, skill.variant);
+	row.direct += skill.direct;
+	row.periodic += skill.periodic;
+	row.healing += skill.healing;
+	row.attacks.mergeHits(skill.attacks);
+	mergeHits(skill.attacks);
+}
+
+void HitStats::mergeHits(const HitStats &other)
+{
+	hits += other.hits;
+	periodic_hits += other.periodic_hits;
+	heavy_hits += other.heavy_hits;
+	critical_hits += other.critical_hits;
+	max_hit = std::max(max_hit, other.max_hit);
+	estimated_hits += other.estimated_hits;
+	estimated_max_hit = std::max(estimated_max_hit, other.estimated_max_hit);
+}
+
+std::uint64_t HitStats::hitCount() const
+{
+	return hits + estimated_hits;
+}
+
+std::uint64_t HitStats::peakHit() const
+{
+	return std::max(max_hit, estimated_max_hit);
+}
+
+double HitStats::heavyPercent() const
 {
 	return direct_hit_percent(*this, heavy_hits);
 }
 
-double CasterStat::criticalPercent() const
+double HitStats::criticalPercent() const
 {
 	return direct_hit_percent(*this, critical_hits);
 }
@@ -103,6 +189,13 @@ void Decoder::TargetClock::observe(const TimingEvent &event)
 
 void Decoder::reset_combat(double seconds)
 {
+	// A first effect can arrive before combat starts. A wipe must not
+	// carry an earlier attempt's cast IDs into the new one.
+	if (started)
+	{
+		recent_effects.clear();
+	}
+
 	started = true;
 	last_damage_seconds = seconds;
 	targets.clear(); // per-combat: a past target's damage/HP/casters are never needed again
@@ -171,9 +264,14 @@ void Decoder::remember_entity(std::uint64_t entity_id, std::uint64_t char_id, do
 		char_to_entity.erase(owner->second);
 	}
 
+	if (npc_entities.contains(entity_id))
+	{
+		// Effects from the former NPC must never become this player's DoT.
+		forget_player_entity(entity_id);
+	}
+
 	entity_to_char[entity_id] = char_id;
 	char_to_entity[char_id] = entity_id;
-	entity_to_name.erase(entity_id);
 	npc_entities.erase(entity_id);
 	discard_target(entity_id);
 
@@ -229,6 +327,12 @@ void Decoder::remember_entity(std::uint64_t entity_id, std::uint64_t char_id, do
 			}
 
 			total.amount += amount;
+
+			for (const auto &skill : inserted.node.mapped().skills)
+			{
+				skill_row(total.skills, skill.id, skill.variant).healing += skill.healing;
+			}
+
 			rebuild_healing_clock(inserted.position->first);
 		}
 
@@ -242,6 +346,8 @@ void Decoder::remember_entity(std::uint64_t entity_id, std::uint64_t char_id, do
 	// binding for that row even when the world reuses its old entity ID.
 	for (auto &[id, target] : targets)
 	{
+		target.recovery.resolveSource({entity_id, char_id});
+
 		for (auto &mark : target.deaths)
 		{
 			if (mark.caster == CasterKey{entity_id, 0})
@@ -283,25 +389,22 @@ void Decoder::remember_entity(std::uint64_t entity_id, std::uint64_t char_id, do
 			if (!inserted.inserted)
 			{
 				auto &existing = inserted.position->second;
-				const auto &resolved = inserted.node.mapped();
+				auto &resolved = inserted.node.mapped();
 				const auto damage = existing.damage + resolved.damage;
 				const auto periodic_damage = existing.periodic_damage + resolved.periodic_damage;
-				const auto hits = existing.hits + resolved.hits;
-				const auto periodic_hits = existing.periodic_hits + resolved.periodic_hits;
-				const auto heavy_hits = existing.heavy_hits + resolved.heavy_hits;
-				const auto critical_hits = existing.critical_hits + resolved.critical_hits;
 
 				if (resolved.last_hit > existing.last_hit)
 				{
-					existing = resolved;
+					std::swap(existing, resolved);
+				}
+
+				for (const auto &skill : resolved.skills)
+				{
+					existing.addSkill(skill);
 				}
 
 				existing.damage = damage;
 				existing.periodic_damage = periodic_damage;
-				existing.hits = hits;
-				existing.periodic_hits = periodic_hits;
-				existing.heavy_hits = heavy_hits;
-				existing.critical_hits = critical_hits;
 				rebuild_caster_clock(id, inserted.position->first);
 
 				if (existing.stopped || dead_casters.contains(inserted.position->first))
@@ -395,6 +498,18 @@ void Decoder::forget_player_entity(std::uint64_t entity_id)
 {
 	entity_charges.erase(entity_id);
 
+	if (entity_to_char.contains(entity_id))
+	{
+		std::erase_if(recent_effects, [&](const RecentEffect &effect) {
+			return effect.event.caster_id == entity_id;
+		});
+	}
+
+	for (auto &[id, target] : targets)
+	{
+		target.recovery.forgetSource(entity_id);
+	}
+
 	if (local_player_entity == entity_id)
 	{
 		local_player_entity = 0;
@@ -462,6 +577,38 @@ Affiliation Decoder::affiliation(const CasterKey &key) const
 	}
 
 	return Affiliation::UNKNOWN;
+}
+
+std::uint64_t Decoder::tick_cast_skill(const DotEvent &tick, double seconds) const
+{
+	if (!tick.cast_id || !tick.effect_id)
+	{
+		return 0;
+	}
+
+	std::uint64_t skill = 0;
+
+	for (auto it = recent_effects.rbegin(); it != recent_effects.rend(); ++it)
+	{
+		if (seconds - it->seconds >= COMBAT_CLEAR_SECONDS)
+		{
+			break;
+		}
+
+		const auto &event = it->event;
+
+		if (event.target_id == tick.target_id && event.caster_id == tick.caster_id && event.cast_id == tick.cast_id && event.effect_id == tick.effect_id)
+		{
+			if (skill && skill != event.skill_id)
+			{
+				return 0;
+			}
+
+			skill = event.skill_id;
+		}
+	}
+
+	return skill;
 }
 
 void Decoder::onMessage(std::uint16_t opcode, std::span<const std::uint8_t> body, double seconds)
@@ -571,19 +718,33 @@ void Decoder::onMessage(std::uint16_t opcode, std::span<const std::uint8_t> body
 		return;
 	}
 
-	// A combat-entity name (0x446f) is the only captured source of monster/NPC
-	// names, so it fills the target-name directory.
-	if (opcode == ENTITY_NAME_TAG)
+	if (opcode == NPC_DIALOGUE_TAG)
 	{
-		remember_entity_name(body, seconds);
+		if (const auto speaker = decodeNpcSpeaker(body))
+		{
+			remember_npc(*speaker, seconds, {NpcKind::CREATURE});
+		}
+
+		return;
+	}
+
+	if (opcode == OBJECT_STATE_TAG)
+	{
+		const auto entity = decodeMechanism(body);
+
+		if (entity && !entity_to_char.contains(*entity) && *entity != login_entity_id && *entity != local_player_entity)
+		{
+			remember_npc(*entity, seconds, {NpcKind::MECHANISM});
+		}
+
 		return;
 	}
 
 	if (opcode == NPC_SPAWN_TAG)
 	{
-		if (const auto entity = decodeNpcSpawn(body))
+		if (const auto spawn = decodeNpcSpawn(body))
 		{
-			remember_npc(*entity, seconds);
+			remember_npc(spawn->entity_id, seconds, {NpcKind::CREATURE, spawn->template_id});
 		}
 
 		return;
@@ -635,6 +796,7 @@ void Decoder::onMessage(std::uint16_t opcode, std::span<const std::uint8_t> body
 		// An attribute refresh alone cannot reopen a dead target.
 		if (!target->second.has_hp || target->second.hp > 0)
 		{
+			target->second.recovery.observe(*stats->hp, 0, seconds, stats->loss_rate);
 			update_target_hp(stats->entity_id, target->second, *stats->hp);
 		}
 
@@ -664,6 +826,7 @@ void Decoder::onMessage(std::uint16_t opcode, std::span<const std::uint8_t> body
 
 			if (const auto target = targets.find(*entity); target != targets.end())
 			{
+				target->second.recovery.interrupt();
 				target->second.q_attack = false;
 				target->second.cast_end = 0.0;
 				target->second.q_casts.clear();
@@ -712,6 +875,7 @@ void Decoder::onMessage(std::uint16_t opcode, std::span<const std::uint8_t> body
 			created_party_id = 0;
 			party_creator_char_id = 0;
 			update_party(0, true);
+			interruptRecovery();
 			stop_all_casters(seconds);
 		}
 
@@ -790,6 +954,34 @@ void Decoder::onMessage(std::uint16_t opcode, std::span<const std::uint8_t> body
 		return;
 	}
 
+	if (opcode == EFFECT_ADD_TAG || opcode == EFFECT_UPDATE_TAG || opcode == EFFECT_REMOVE_TAG)
+	{
+		if (const auto effect = decodeEffect(opcode, body))
+		{
+			if (effect->cast_id && effect->skill_id && effect->caster_id != effect->target_id && !npc_entities.contains(effect->caster_id))
+			{
+				// Bound the lookup even during large fights with frequent refreshes.
+				constexpr std::size_t MAX_RECENT_EFFECTS = 8192;
+
+				if (recent_effects.size() >= MAX_RECENT_EFFECTS)
+				{
+					recent_effects.pop_front();
+				}
+
+				recent_effects.push_back({*effect, seconds});
+			}
+
+			const auto target = targets.find(effect->target_id);
+
+			if (target != targets.end())
+			{
+				target->second.recovery.effect(*effect, caster_key(effect->caster_id), opcode == EFFECT_REMOVE_TAG, seconds);
+			}
+		}
+
+		return;
+	}
+
 	// Periodic HP damage has its own record, independent of the lifecycle
 	// messages that announce or refresh effects.
 	if (opcode == DOT_TAG)
@@ -812,12 +1004,41 @@ void Decoder::onMessage(std::uint16_t opcode, std::span<const std::uint8_t> body
 			return;
 		}
 
+		const auto caster = caster_key(dot->caster_id);
+		const auto target = targets.find(dot->target_id);
+		const auto cast_skill = tick_cast_skill(*dot, seconds);
+		const auto skill = dot->skill_id ? dot->skill_id : cast_skill;
+
+		if (isNpcSkill(skill))
+		{
+			return;
+		}
+
+		if (target != targets.end())
+		{
+			// A delayed tick can outlive the entity-to-character binding.
+			// After ID reuse require a matching cast seen under the current owner.
+			const auto &rows = target->second.casters;
+			const auto first = rows.lower_bound({caster.entity_id, 0});
+			const auto last = rows.upper_bound({caster.entity_id, std::numeric_limits<std::uint64_t>::max()});
+			const bool reused = std::any_of(first, last, [&](const auto &row) {
+				return row.first != caster;
+			});
+
+			if (reused && (!cast_skill || cast_skill != skill))
+			{
+				return;
+			}
+		}
+
 		if (npc_entities.contains(dot->target_id))
 		{
 			remember_player(dot->caster_id);
 		}
 
-		apply_damage(dot->caster_id, dot->target_id, dot->damage, {.periodic = true}, false, 0, seconds);
+		const SkillUse use{skill, identifiesSpecialization(dot->skill_id) ? ++skill_order : 0};
+		apply_damage(dot->caster_id, dot->target_id, dot->damage, {.skill = use, .periodic = true}, false, 0, seconds);
+		targets.at(dot->target_id).recovery.tick(*dot, caster);
 		return;
 	}
 
@@ -829,7 +1050,7 @@ void Decoder::onMessage(std::uint16_t opcode, std::span<const std::uint8_t> body
 
 		if (hot)
 		{
-			apply_heal(hot->caster_id, hot->target_id, hot->amount, seconds, true);
+			apply_heal(*hot, seconds, true);
 		}
 
 		return;
@@ -844,7 +1065,7 @@ void Decoder::onMessage(std::uint16_t opcode, std::span<const std::uint8_t> body
 
 		if (heal)
 		{
-			apply_heal(heal->caster_id, heal->target_id, heal->amount, seconds, false);
+			apply_heal(*heal, seconds, false);
 		}
 
 		return;
@@ -892,27 +1113,22 @@ void Decoder::onMessage(std::uint16_t opcode, std::span<const std::uint8_t> body
 	}
 
 	const bool dead = event->killed || (event->has_target_hp && event->target_hp == 0);
+	const auto source = npc_entities.find(event->caster_id);
+	// A capture may start after the spawn. The skill identifies this hit only.
+	const bool npc_source = source != npc_entities.end() || isNpcSkill(event->skill_id);
 
-	if (npc_entities.contains(event->caster_id))
+	// Mechanisms can hit unclassified monsters. Their victims are not player evidence.
+	if (source != npc_entities.end() && source->second.kind == NpcKind::CREATURE && !npc_entities.contains(event->target_id))
 	{
-		// The outcome is still authoritative even though NPC damage is excluded.
-		const auto target = targets.find(event->target_id);
+		// A hit on an unclassified entity can identify a player. Preserve
+		// the existing exceptions for a tracked kill or a target left at 1 HP.
+		const bool at_floor = event->has_target_hp && event->target_hp == 1;
 
-		if (dead && target != targets.end())
-		{
-			finish_target(event->target_id, seconds);
-		} else if (target != targets.end() && event->has_target_hp && event->target_hp == 1)
-		{
-			if (!target->second.has_hp || target->second.hp > 0)
-			{
-				update_target_hp(event->target_id, target->second, 1);
-			}
-		} else
+		if (!targets.contains(event->target_id) || (!dead && !at_floor))
 		{
 			remember_player(event->target_id);
+			return;
 		}
-
-		return;
 	}
 
 	if (entity_to_char.contains(event->target_id) || player_entities.contains(event->target_id))
@@ -920,7 +1136,7 @@ void Decoder::onMessage(std::uint16_t opcode, std::span<const std::uint8_t> body
 		return;
 	}
 
-	if (event->damage)
+	if (!npc_source && event->damage)
 	{
 		if (npc_entities.contains(event->target_id))
 		{
@@ -928,8 +1144,41 @@ void Decoder::onMessage(std::uint16_t opcode, std::span<const std::uint8_t> body
 		}
 
 		// Account for the final hit before freezing the target and selecting its successor.
-		const HitFlags flags{.heavy = event->heavy, .critical = event->isCritical()};
+		const SkillUse use{event->skill_id, ++skill_order, event->skill_traits};
+		const HitFlags flags{.skill = use, .heavy = event->heavy, .critical = event->isCritical()};
 		apply_damage(event->caster_id, event->target_id, event->damage, flags, event->has_target_hp && !dead, event->target_hp, seconds);
+	}
+
+	if (auto target = targets.find(event->target_id); target != targets.end())
+	{
+		// NPC hits change HP without adding player damage or extending clocks.
+		auto &stat = target->second;
+
+		if (stat.has_hp && !stat.hp)
+		{
+			return;
+		}
+
+		if (npc_source && event->has_target_hp && !dead)
+		{
+			update_target_hp(event->target_id, stat, event->target_hp);
+		}
+
+		// HP reflects passed damage, not the full hit absorbed by a shield.
+		auto &recovery = stat.recovery;
+
+		if (event->has_target_hp && event->has_passed_damage)
+		{
+			recovery.observe(event->target_hp, event->passed_damage, seconds);
+		} else if (!dead)
+		{
+			recovery.interrupt();
+
+			if (event->has_target_hp)
+			{
+				recovery.observe(event->target_hp, 0, seconds);
+			}
+		}
 	}
 
 	if (dead)
@@ -1049,22 +1298,12 @@ void Decoder::apply_damage(std::uint64_t caster_id, std::uint64_t target_id, std
 
 	// A death needs revival evidence before a direct hit can resume the row.
 	stat.damage += damage;
-	++stat.hits;
+	const HitStats hit{.hits = 1, .periodic_hits = flags.periodic, .heavy_hits = flags.heavy, .critical_hits = flags.critical, .max_hit = damage};
+	stat.addSkill({.id = flags.skill.id, .direct = flags.periodic ? 0 : damage, .periodic = flags.periodic ? damage : 0, .attacks = hit, .variant = flags.skill});
 
 	if (flags.periodic)
 	{
 		stat.periodic_damage += damage;
-		++stat.periodic_hits;
-	}
-
-	if (flags.heavy)
-	{
-		++stat.heavy_hits;
-	}
-
-	if (flags.critical)
-	{
-		++stat.critical_hits;
 	}
 
 	if (resumed)
@@ -1094,18 +1333,24 @@ void Decoder::apply_damage(std::uint64_t caster_id, std::uint64_t target_id, std
 	}
 }
 
-void Decoder::apply_heal(std::uint64_t caster_id, std::uint64_t target_id, std::uint64_t amount, double seconds, bool periodic)
+void Decoder::apply_heal(const HealEvent &heal, double seconds, bool periodic)
 {
+	// Even a self-heal can refill a dummy between two damage observations.
+	if (auto target = targets.find(heal.target_id); target != targets.end())
+	{
+		target->second.recovery.interrupt();
+	}
+
 	// Self-heals (lifesteal, potions, self-cast effects) are not counted: the
 	// meter tracks healing dealt to other players only. Healing also only
 	// accumulates inside an active combat; a heal before the first hit is
 	// irrelevant and the next combat reset clears any such noise anyway.
-	if (!started || seconds - last_damage_seconds >= COMBAT_CLEAR_SECONDS || amount == 0 || caster_id == target_id)
+	if (!started || seconds - last_damage_seconds >= COMBAT_CLEAR_SECONDS || !heal.amount || heal.caster_id == heal.target_id || npc_entities.contains(heal.caster_id))
 	{
 		return;
 	}
 
-	const auto key = caster_key(caster_id);
+	const auto key = caster_key(heal.caster_id);
 
 	// Healing can arrive before a caster's first hit, outside the damage-row limits.
 	if (caster_healing.size() >= MAX_HEALING_CASTERS && !caster_healing.contains(key))
@@ -1115,7 +1360,7 @@ void Decoder::apply_heal(std::uint64_t caster_id, std::uint64_t target_id, std::
 
 	auto &stat = caster_healing[key];
 
-	if (stat.amount > std::numeric_limits<std::uint64_t>::max() - amount)
+	if (stat.amount > std::numeric_limits<std::uint64_t>::max() - heal.amount)
 	{
 		throw std::runtime_error("Переполнен счётчик лечения игрока.");
 	}
@@ -1130,7 +1375,11 @@ void Decoder::apply_heal(std::uint64_t caster_id, std::uint64_t target_id, std::
 		start_healing_clock(key, seconds);
 	}
 
-	stat.amount += amount;
+	const auto skill = periodic && !heal.skill_id ? hotSkill(heal.effect_id) : heal.skill_id;
+	const bool confirmed = !periodic || identifiesSpecialization(heal.skill_id);
+	const SkillUse use{skill, confirmed ? ++skill_order : 0, heal.skill_traits};
+	skill_row(stat.skills, skill, use).healing += heal.amount;
+	stat.amount += heal.amount;
 }
 
 void Decoder::remember_roster(std::uint16_t opcode, std::span<const std::uint8_t> body, double seconds)
@@ -1216,28 +1465,16 @@ void Decoder::remember_profile(std::span<const std::uint8_t> body, double second
 	}
 }
 
-void Decoder::remember_entity_name(std::span<const std::uint8_t> body, double seconds)
+void Decoder::remember_npc(std::uint64_t entity_id, double seconds, NpcInfo npc)
 {
-	const auto entity = decodeEntityName(body);
-
-	if (!entity)
+	if (const auto known = npc_entities.find(entity_id); known != npc_entities.end())
 	{
-		return;
-	}
+		// A later spawn can resolve a speaker or reuse the ID. Dialogue must not erase the template.
+		if (npc.template_id || npc.kind == NpcKind::MECHANISM)
+		{
+			known->second.template_id = npc.template_id;
+		}
 
-	if (entity_to_name.size() >= 4096 && !entity_to_name.contains(entity->entity_id))
-	{
-		throw std::runtime_error("Превышен лимит справочника имён.");
-	}
-
-	remember_npc(entity->entity_id, seconds);
-	entity_to_name[entity->entity_id] = entity->name;
-}
-
-void Decoder::remember_npc(std::uint64_t entity_id, double seconds)
-{
-	if (npc_entities.contains(entity_id))
-	{
 		return;
 	}
 
@@ -1246,11 +1483,30 @@ void Decoder::remember_npc(std::uint64_t entity_id, double seconds)
 		throw std::runtime_error("Превышен лимит справочника NPC.");
 	}
 
-	npc_entities.insert(entity_id);
+	npc_entities.emplace(entity_id, npc);
 	forget_player_entity(entity_id);
 	player_entities.erase(entity_id);
-	dead_casters.erase(CasterKey{entity_id, 0});
-	caster_defenses.erase(CasterKey{entity_id, 0});
+	const CasterKey anonymous{entity_id, 0};
+	dead_casters.erase(anonymous);
+	caster_defenses.erase(anonymous);
+
+	// Hiding the row alone lets a later player profile inherit the NPC's heals and HPS clock.
+	if (caster_healing.erase(anonymous))
+	{
+		std::erase_if(healing_timing, [&](const auto &event) {
+			if (event.caster != anonymous)
+			{
+				return false;
+			}
+
+			if (event.kind == TimingKind::HIT)
+			{
+				--healing_clock_starts;
+			}
+
+			return true;
+		});
+	}
 
 	if (const auto owner = entity_to_char.find(entity_id); owner != entity_to_char.end())
 	{
@@ -1364,6 +1620,17 @@ void Decoder::finish_target(std::uint64_t entity_id, double seconds)
 		stop_caster_clock(caster, seconds);
 	}
 
+	// Post-kill stat updates can remove scaling buffs. Freeze this fight's
+	// maximum while the connection cache remains available for the next life.
+	const auto maximum = entity_max_hp.find(entity_id);
+	dead->second.max_hp_at_death.reset();
+
+	if (maximum != entity_max_hp.end() && maximum->second >= dead->second.hp)
+	{
+		dead->second.max_hp_at_death = maximum->second;
+	}
+
+	dead->second.recovery.finish(seconds);
 	dead->second.has_hp = true;
 	dead->second.hp = 0;
 	dead->second.last_hit_hp = 0;
@@ -1711,6 +1978,8 @@ void Decoder::observe_defense_result(const DamageEvent &event, double seconds)
 
 void Decoder::clear()
 {
+	recent_effects.clear();
+
 	// keep the name directory so a reset does not require a fresh roster
 	started = false;
 	last_damage_seconds = 0.0;
@@ -1779,24 +2048,108 @@ void Decoder::cycle_target(int steps)
 	pinned_target = target->first;
 }
 
-CombatSummary CombatSummary::damageView(bool include_periodic_damage) const
+void Decoder::interruptRecovery()
 {
-	CombatSummary result = *this;
+	recent_effects.clear();
 
-	if (!include_periodic_damage)
+	for (auto &[id, target] : targets)
 	{
-		for (auto &[key, stat] : result.casters)
+		target.recovery.interrupt();
+	}
+}
+
+void Decoder::recover_damage(CombatSummary &result, const DotRecovery &recovery, double seconds) const
+{
+	const auto available = recovery.remainder();
+
+	if (!available)
+	{
+		return;
+	}
+
+	if (available > std::numeric_limits<std::uint64_t>::max() - result.total_damage)
+	{
+		throw std::runtime_error("Переполнен счётчик урона по цели.");
+	}
+
+	result.total_damage += available;
+	result.unassigned_damage = available;
+
+	// Project onto the snapshot so late ticks can replace an estimate without
+	// rewriting hit history, crit denominators or caster clocks.
+	DotRecovery::Totals totals;
+
+	for (const auto &[key, stat] : result.casters)
+	{
+		const auto estimate = recovery.estimate(key);
+		totals.damage += estimate.damage;
+		totals.observed += estimate.observed;
+	}
+
+	const double scale = totals.damage > 0.0 ? std::min(1.0, static_cast<double>(available) / totals.damage) : 0.0;
+
+	for (auto &[key, stat] : result.casters)
+	{
+		std::map<std::uint64_t, DotRecovery::SkillEstimate> skills;
+		const double estimate = recovery.estimate(key, &skills).damage;
+
+		if (estimate <= 0.0)
 		{
-			result.total_damage -= stat.periodic_damage;
-			stat.damage -= stat.periodic_damage;
-			stat.periodic_damage = 0;
-			stat.hits -= stat.periodic_hits;
-			stat.periodic_hits = 0;
-			stat.dps = static_cast<double>(stat.damage) / std::max(1.0, stat.active_seconds);
+			continue;
+		}
+
+		const double amount = std::round(estimate * scale);
+		const auto damage = amount >= static_cast<double>(result.unassigned_damage) ? result.unassigned_damage : static_cast<std::uint64_t>(amount);
+		stat.damage += damage;
+		stat.periodic_damage += damage;
+		result.unassigned_damage -= damage;
+
+		struct RecoveredSkill
+		{
+			std::uint64_t first_id;
+			std::uint64_t damage = 0;
+			std::uint64_t ticks = 0;
+			std::uint64_t peak = 0;
+		};
+		std::map<std::uint64_t, RecoveredSkill> groups;
+
+		// Round cumulative shares so skill rows add up to the exact player total.
+		double cumulative = 0.0;
+		std::uint64_t allocated = 0;
+
+		for (const auto &[id, skill] : skills)
+		{
+			cumulative += skill.damage;
+			const double rounded = std::round(cumulative / estimate * static_cast<double>(damage));
+			const auto through = id == skills.rbegin()->first || rounded >= static_cast<double>(damage) ? damage : static_cast<std::uint64_t>(rounded);
+
+			if (through > allocated)
+			{
+				const auto credited = through - allocated;
+				auto &group = groups.try_emplace(skillGroup(id), RecoveredSkill{id}).first->second;
+				group.damage += credited;
+				group.ticks += skill.ticks;
+				group.peak = std::max(group.peak, estimated_dot_peak(skill, credited, scale));
+				allocated = through;
+			}
+		}
+
+		// Repeated short casts can reset the clock faster than HP drains. Apply the
+		// fallback once per group so an interrupted stage never adds a tick of its own.
+		for (const auto &[id, group] : groups)
+		{
+			const auto minimum = std::max<std::uint64_t>(1, group.damage / group.peak);
+			const auto ticks = std::clamp(group.ticks, minimum, group.damage);
+			const HitStats hits{.estimated_hits = ticks, .estimated_max_hit = group.peak};
+			stat.addSkill({.id = group.first_id, .periodic = group.damage, .attacks = hits});
 		}
 	}
 
-	return result;
+	// Hide only the still-unresolved part. It cannot displace confirmed damage.
+	const double pending = std::round(recovery.pending(seconds, totals.observed, available - result.unassigned_damage));
+	const auto hidden = pending >= static_cast<double>(result.unassigned_damage) ? result.unassigned_damage : static_cast<std::uint64_t>(pending);
+	result.total_damage -= hidden;
+	result.unassigned_damage -= hidden;
 }
 
 CombatSummary Decoder::summary(double seconds, bool receiving) const
@@ -1816,13 +2169,20 @@ CombatSummary Decoder::summary(double seconds, bool receiving) const
 		result.target_max_hp = stat.highest_hp;
 		result.elapsed = stat.clock.elapsed(seconds);
 
-		if (const auto max = entity_max_hp.find(shown_id); max != entity_max_hp.end() && stat.hp <= max->second)
+		if (stat.has_hp && stat.hp == 0)
+		{
+			result.target_max_hp = stat.max_hp_at_death.value_or(stat.highest_hp);
+			result.target_max_hp_exact = stat.max_hp_at_death.has_value();
+		} else if (const auto max = entity_max_hp.find(shown_id); max != entity_max_hp.end() && stat.hp <= max->second)
 		{
 			result.target_max_hp = max->second;
 			result.target_max_hp_exact = true;
 		}
 
-		result.target_name = entity_to_name.contains(shown_id) ? entity_to_name.at(shown_id) : std::string{};
+		if (const auto npc = npc_entities.find(shown_id); npc != npc_entities.end() && npc->second.template_id)
+		{
+			result.target_name = npcName(npc->second.template_id);
+		}
 
 		// Share denominator is the damage dealt to this target, not the whole
 		// combat across every target.
@@ -1859,6 +2219,7 @@ CombatSummary Decoder::summary(double seconds, bool receiving) const
 	if (current != targets.end())
 	{
 		result.casters = current->second.casters;
+		recover_damage(result, current->second.recovery, seconds);
 
 		// Shared healing includes players who never hit this target, until its next reset.
 		for (const auto &[key, healing] : caster_healing)
@@ -1873,10 +2234,25 @@ CombatSummary Decoder::summary(double seconds, bool receiving) const
 			view.healing = healing.amount;
 			view.healing_active_seconds = healing.secondsAt(healing_combat_seconds(seconds));
 			view.hps = static_cast<double>(healing.amount) / std::max(1.0, view.healing_active_seconds);
+
+			// Healing is shared across targets. Merge it only into the snapshot.
+			for (const auto &skill : healing.skills)
+			{
+				view.addSkill(skill);
+			}
 		}
 
 		for (auto &[key, view] : result.casters)
 		{
+			std::sort(view.skills.begin(), view.skills.end(), [](const auto &a, const auto &b) {
+				if (a.total() != b.total())
+				{
+					return a.total() > b.total();
+				}
+
+				return a.healing != b.healing ? a.healing > b.healing : a.id < b.id;
+			});
+
 			view.charge = caster_charge(key);
 			view.affiliation = affiliation(key);
 

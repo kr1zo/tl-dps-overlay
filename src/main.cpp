@@ -1600,6 +1600,8 @@ int run(const Options &options, dps::Overlay &overlay)
 
 		if (session)
 		{
+			session->decoder.interruptRecovery();
+
 			if (auto summary = session->decoder.summary(elapsed(start), false); summary.started)
 			{
 				last_summary = std::move(summary);

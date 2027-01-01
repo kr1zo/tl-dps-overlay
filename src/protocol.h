@@ -14,7 +14,11 @@ namespace dps
 // Direct-damage event opcode, confirmed against reported hit values.
 inline constexpr std::uint16_t DIRECT_TAG = 0x4a7f;
 
-// Actual periodic damage, distinct from effect lifecycle messages 0x4a7b/d.
+inline constexpr std::uint16_t EFFECT_ADD_TAG = 0x4a7b;
+inline constexpr std::uint16_t EFFECT_REMOVE_TAG = 0x4a7c;
+inline constexpr std::uint16_t EFFECT_UPDATE_TAG = 0x4a7d;
+
+// Actual periodic damage, distinct from effect lifecycle messages.
 inline constexpr std::uint16_t DOT_TAG = 0x4a62;
 
 // Direct heal (mirror of 0x4a7f): field 2 target, field 3 caster, field 5 amount.
@@ -54,11 +58,14 @@ inline constexpr std::uint16_t VISIBLE_TAG = 0x6f79;
 // raid presence covers characters outside the local party roster
 inline constexpr std::uint16_t ENTITY_PROFILE_TAG = 0x1f70;
 
-// internal monster name by combat entity ID
-inline constexpr std::uint16_t ENTITY_NAME_TAG = 0x446f;
+// NPC dialogue identifies a speaker, but the same line can have multiple speakers.
+inline constexpr std::uint16_t NPC_DIALOGUE_TAG = 0x446f;
 
 // NPC spawn: field 3 is the combat ID; fields 4 and 32 repeat its template ID.
 inline constexpr std::uint16_t NPC_SPAWN_TAG = 0x6f68;
+
+// Field object state: the object ID is distinct from its optional operator.
+inline constexpr std::uint16_t OBJECT_STATE_TAG = 0x6f7c;
 
 // Entity death/respawn. Field 1 is the combat entity id; field 2 is empty on
 // death and carries a nested {1: respawn_id} on respawn.
@@ -146,9 +153,8 @@ inline constexpr std::uint32_t LOGIN_CHARACTER_ID_FIELD = 2;
 inline constexpr std::uint32_t LOGIN_CHARACTER_NAME_FIELD = 3;
 inline constexpr std::uint32_t LOGIN_EFFECTS_FIELD = 4; // repeated, nested
 
-// Field numbers of an entity-name record (0x446f).
-inline constexpr std::uint32_t ENTITY_NAME_ID_FIELD = 1;   // bytes: raw varint entity id
-inline constexpr std::uint32_t ENTITY_NAME_TEXT_FIELD = 2; // string
+inline constexpr std::uint32_t DIALOGUE_SPEAKER_FIELD = 1; // bytes: raw varint entity id
+inline constexpr std::uint32_t DIALOGUE_KEY_FIELD = 2;
 
 // Field numbers of a death/respawn record (0x6f52).
 inline constexpr std::uint32_t DEATH_ENTITY_FIELD = 1; // varint: combat entity id
@@ -160,6 +166,7 @@ inline constexpr std::uint32_t ZONE_NEW_FIELD = 3; // varint: next zone hash
 
 struct DamageEvent
 {
+	std::uint32_t skill_traits = 0;
 	bool has_target_hp = false;
 	bool has_hit_result = false;
 	bool has_damage = false;
@@ -187,9 +194,23 @@ struct DamageEvent
 // A confirmed periodic damage tick (0x4a62).
 struct DotEvent
 {
+	std::uint64_t skill_id = 0;
+	std::uint64_t cast_id = 0;
+	std::uint64_t effect_id = 0;
 	std::uint64_t damage = 0;
 	std::uint64_t caster_id = 0;
 	std::uint64_t target_id = 0;
+};
+
+struct EffectEvent
+{
+	std::uint64_t skill_id = 0;
+	std::uint64_t cast_id = 0;
+	std::uint64_t target_id = 0;
+	std::uint64_t caster_id = 0;
+	std::uint64_t effect_id = 0;
+	std::uint64_t previous = 0;
+	std::uint64_t instance = 0;
 };
 
 // A heal from a direct cast (0x4a70) or a periodic tick (0x4a63). The amount is
@@ -199,6 +220,9 @@ struct HealEvent
 	std::uint64_t amount = 0;
 	std::uint64_t caster_id = 0;
 	std::uint64_t target_id = 0;
+	std::uint64_t skill_id = 0;
+	std::uint64_t effect_id = 0;
+	std::uint32_t skill_traits = 0;
 };
 
 // The full ability window covers Q charging without guessing a skill-specific impact.
@@ -233,7 +257,8 @@ struct EntityStats
 	std::uint64_t entity_id = 0;
 	std::optional<std::uint64_t> hp;
 	std::optional<std::uint64_t> max_hp;
-	std::optional<Charge> charge; // absent when this update does not touch the slot
+	std::optional<std::uint64_t> loss_rate; // 1/10000 HP per second; empty field clears it
+	std::optional<Charge> charge;			// absent when this update does not touch the slot
 };
 
 struct CharacterName
@@ -259,11 +284,10 @@ struct VisibleEntity
 	Charge charge = Charge::UNKNOWN;
 };
 
-// server-side monster name without localization
-struct EntityName
+struct NpcSpawn
 {
 	std::uint64_t entity_id = 0;
-	std::string name;
+	std::uint64_t template_id = 0;
 };
 
 // A death/respawn event. `died` is true when field 2 is an empty string (the
@@ -279,6 +303,8 @@ std::optional<DamageEvent> decodeDirect(std::span<const std::uint8_t> body);
 
 // Rejects missing fields, zero damage and negative ZigZag damage.
 std::optional<DotEvent> decodeDot(std::span<const std::uint8_t> body);
+
+std::optional<EffectEvent> decodeEffect(std::uint16_t opcode, std::span<const std::uint8_t> body);
 
 // Same rejection rules for healing: missing fields, zero or negative amounts.
 std::optional<HealEvent> decodeHeal(std::span<const std::uint8_t> body);
@@ -302,12 +328,11 @@ RosterUpdate decodeRoster(std::uint16_t opcode, std::span<const std::uint8_t> bo
 // id and a combat entity id are all present.
 std::optional<VisibleEntity> decodeVisible(std::span<const std::uint8_t> body);
 
-// Decodes a 0x446f body. Returns nullopt unless a combat entity id and a
-// plausible name are both present.
-std::optional<EntityName> decodeEntityName(std::span<const std::uint8_t> body);
+std::optional<std::uint64_t> decodeNpcSpeaker(std::span<const std::uint8_t> body);
 
 // Requires a nonzero combat ID and matching nonzero template fields.
-std::optional<std::uint64_t> decodeNpcSpawn(std::span<const std::uint8_t> body);
+std::optional<NpcSpawn> decodeNpcSpawn(std::span<const std::uint8_t> body);
+std::optional<std::uint64_t> decodeMechanism(std::span<const std::uint8_t> body);
 
 // Decodes a 0x6f52 body. Returns nullopt when the entity id or the state field
 // is missing.

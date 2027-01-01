@@ -20,3 +20,4 @@ IDR_CHARGE_15 RCDATA "charge-2.png"
 
 IDR_SKULL RCDATA "skull.png"
 IDR_HP_LIQUID RCDATA "hp-liquid.png"
+IDR_SKILL_ICONS RCDATA "skill-icons.png"

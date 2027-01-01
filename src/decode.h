@@ -1,9 +1,10 @@
 #pragma once
 
+#include "dot_recovery.h"
 #include "protocol.h"
 
 #include <cstdint>
-#include <compare>
+#include <deque>
 #include <map>
 #include <optional>
 #include <set>
@@ -24,14 +25,6 @@ inline constexpr double COMBAT_CLEAR_SECONDS = 60.0;
 // hold briefly to absorb interleaved boss and add hits
 inline constexpr double TARGET_HOLD_SECONDS = 1.0;
 
-// The server can reuse an entity ID for a different character during one combat.
-struct CasterKey
-{
-	std::uint64_t entity_id = 0;
-	std::uint64_t char_id = 0;
-	auto operator<=>(const CasterKey &) const = default;
-};
-
 enum class Affiliation
 {
 	UNKNOWN,
@@ -40,16 +33,52 @@ enum class Affiliation
 	RAID,
 };
 
+// Only snapshots include estimates. Exact counters also drive hit history and crit rates.
+struct HitStats
+{
+	std::uint64_t hits = 0;
+	std::uint64_t periodic_hits = 0;
+	std::uint64_t heavy_hits = 0;
+	std::uint64_t critical_hits = 0;
+	std::uint64_t max_hit = 0;
+	std::uint64_t estimated_hits = 0;
+	std::uint64_t estimated_max_hit = 0;
+
+	void mergeHits(const HitStats &other);
+	std::uint64_t hitCount() const;
+	std::uint64_t peakHit() const;
+	double heavyPercent() const;
+	double criticalPercent() const;
+};
+
+struct SkillUse
+{
+	std::uint64_t id = 0;
+	std::uint64_t order = 0;
+	std::uint32_t traits = 0;
+};
+
+struct SkillStat
+{
+	std::uint64_t id = 0; // stable group key, zero for missing metadata
+	std::uint64_t direct = 0;
+	std::uint64_t periodic = 0;
+	std::uint64_t healing = 0;
+	HitStats attacks;
+	SkillUse variant;
+
+	std::uint64_t total() const
+	{
+		return direct + periodic;
+	}
+};
+
 // One player's contribution within the current combat.
-struct CasterStat
+struct CasterStat: HitStats
 {
 	std::uint64_t damage = 0;
-	std::uint64_t periodic_damage = 0; // subset of damage, retained regardless of the D button
+	std::uint64_t periodic_damage = 0; // explicit ticks and recovered damage
 	std::uint64_t healing = 0;		   // shared healing since the last healing/combat reset
-	std::uint64_t hits = 0;			   // positive direct hits and periodic ticks
-	std::uint64_t periodic_hits = 0;   // subset of hits, retained regardless of the D button
-	std::uint64_t heavy_hits = 0;	   // direct subset of hits, marked by field 19
-	std::uint64_t critical_hits = 0;   // may overlap with heavy_hits
 	double last_hit = 0.0;			   // stream seconds of this caster's latest hit
 	double active_seconds = 0.0;	   // own accumulated time; summaries include up to 5 s after the last hit
 	double clock_last_hit = 0.0;
@@ -63,8 +92,8 @@ struct CasterStat
 	Charge charge = Charge::UNKNOWN; // equipment at snapshot time, independent of the target
 	Affiliation affiliation = Affiliation::UNKNOWN;
 
-	double heavyPercent() const;
-	double criticalPercent() const;
+	std::vector<SkillStat> skills;
+	void addSkill(const SkillStat &skill);
 };
 
 // A player death during the current combat, used for the HP-bar timeline marker.
@@ -110,6 +139,7 @@ struct CombatSummary
 	// Damage dealt to the target the meter follows: the denominator for each
 	// caster's share. Scoped to the current target.
 	std::uint64_t total_damage = 0;
+	std::uint64_t unassigned_damage = 0; // included in total, never a caster
 	// Sum of shared healing since its last reset: the denominator
 	// for each caster's healing share.
 	std::uint64_t total_healing = 0;
@@ -133,14 +163,11 @@ struct CombatSummary
 	std::uint64_t target_max_hp = 0;
 	bool has_target_hp = false;
 	bool target_max_hp_exact = false;
-	// monster name from 0x446f
+	// Localized NPC template name. Empty keeps the combat ID visible.
 	std::string target_name;
 	// Q presence is separate from its internal countdown when no duration was sent.
 	bool target_q_attack = false;
 	double target_cast_remaining = 0.0;
-
-	// Selects the displayed numerator without changing retained combat data or clocks.
-	CombatSummary damageView(bool include_periodic_damage) const;
 };
 
 // combat state and name directories for one captured connection
@@ -152,6 +179,7 @@ public:
 
 	// Manual reset: drop the current/frozen combat back to the empty state.
 	void clear();
+	void interruptRecovery();
 	bool hasCombat() const
 	{
 		return started;
@@ -173,7 +201,17 @@ private:
 	void remember_name(std::uint64_t char_id, std::string name);
 	void remember_entity(std::uint64_t entity_id, std::uint64_t char_id, double seconds);
 	void remember_player(std::uint64_t entity_id);
-	void remember_npc(std::uint64_t entity_id, double seconds);
+	enum class NpcKind
+	{
+		CREATURE,
+		MECHANISM,
+	};
+	struct NpcInfo
+	{
+		NpcKind kind;
+		std::uint64_t template_id = 0;
+	};
+	void remember_npc(std::uint64_t entity_id, double seconds, NpcInfo npc);
 	void discard_target(std::uint64_t entity_id);
 	void refresh_combat();
 	void remember_login_entity(double seconds);
@@ -185,7 +223,6 @@ private:
 	void update_party(std::uint64_t id, bool replace);
 	void remember_member(std::uint64_t char_id, bool raid);
 	Affiliation affiliation(const CasterKey &key) const;
-	void remember_entity_name(std::span<const std::uint8_t> body, double seconds);
 	void remember_visible(std::span<const std::uint8_t> body, double seconds);
 	void stop_caster(std::uint64_t entity_id, double seconds);
 	void stop_all_casters(double seconds);
@@ -203,8 +240,18 @@ private:
 	bool is_combat_caster(const CasterKey &caster) const;
 	void observe_defense_cast(const CastEvent &cast, double seconds);
 	void observe_defense_result(const DamageEvent &event, double seconds);
+	// Ticks may follow removal, or precede the first direct hit on this target.
+	struct RecentEffect
+	{
+		EffectEvent event;
+		double seconds;
+	};
+	std::deque<RecentEffect> recent_effects;
+	std::uint64_t tick_cast_skill(const DotEvent &tick, double seconds) const;
+
 	struct HitFlags
 	{
+		SkillUse skill;
 		bool periodic = false;
 		bool heavy = false;
 		bool critical = false;
@@ -217,14 +264,14 @@ private:
 	// (caster == target). Healing is target-independent, so it never extends the
 	// combat window or the target's damage rows; the summary includes healers
 	// even when they have not dealt damage to the displayed target.
-	void apply_heal(std::uint64_t caster_id, std::uint64_t target_id, std::uint64_t amount, double seconds, bool periodic);
+	void apply_heal(const HealEvent &heal, double seconds, bool periodic);
 
 	// In-memory directory scoped to one captured TCP connection.
 	std::map<std::uint64_t, std::string> char_to_name;
 	std::map<std::uint64_t, std::uint64_t> entity_to_char;
 	std::map<std::uint64_t, std::uint64_t> char_to_entity;
 	std::set<std::uint64_t> player_entities; // known from combat even without a name
-	std::set<std::uint64_t> npc_entities;	 // positive spawn/name evidence, not combat heuristics
+	std::map<std::uint64_t, NpcInfo> npc_entities;
 	std::uint64_t login_char_id = 0;
 	std::uint64_t login_entity_id = 0;
 	std::map<std::uint64_t, Charge> entity_charges;
@@ -239,14 +286,13 @@ private:
 	// Equipped weapon pair per character id, from the same profile that carries
 	// the name. Keyed by character so a re-mapped entity keeps its class.
 	std::map<std::uint64_t, WeaponPair> char_to_weapons;
-	// Monster/NPC name per combat entity id (0x446f), for the target header.
-	std::map<std::uint64_t, std::string> entity_to_name;
 	// Maximum HP can be announced before the first hit, so it lives with the connection.
 	std::map<std::uint64_t, std::uint64_t> entity_max_hp;
 	// Use the same identity as damage so a reused entity ID cannot transfer healing.
 	struct HealingStat
 	{
 		std::uint64_t amount = 0;
+		std::vector<SkillStat> skills;
 		double active_seconds = 0.0;
 		double clock_started = 0.0; // measured in global active combat time
 		bool clock_running = false;
@@ -288,6 +334,7 @@ private:
 	};
 	std::size_t timing_hits = 0;
 	std::uint32_t hit_order = 0;
+	std::uint64_t skill_order = 0; // common sequence for damage and healing, including equal timestamps
 	std::vector<TimingEvent> healing_timing;
 	std::size_t healing_clock_starts = 0;
 	double healing_elapsed_seconds = 0.0;
@@ -305,9 +352,11 @@ private:
 	};
 	struct TargetStat
 	{
+		DotRecovery recovery;
 		std::uint64_t damage = 0;
 		std::uint64_t hp = 0;
 		std::uint64_t highest_hp = 0; // fallback when the server's maximum was missed
+		std::optional<std::uint64_t> max_hp_at_death;
 		// Attribute updates can include a refill before the first hit of a new attempt.
 		std::optional<std::uint64_t> last_hit_hp;
 		bool has_hp = false;
@@ -330,6 +379,7 @@ private:
 		// End of the announced ability window; zero means no duration was sent.
 		double cast_end = 0.0;
 	};
+	void recover_damage(CombatSummary &result, const DotRecovery &recovery, double seconds) const;
 	void update_target_hp(std::uint64_t target_id, TargetStat &target, std::uint64_t hp);
 	std::map<std::uint64_t, TargetStat> targets;
 	// The entity id of the most recent damage event: the mob the player is
