@@ -7,9 +7,11 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <future>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -84,11 +86,7 @@ public:
 	{
 		return reset_requested.exchange(false, std::memory_order_acq_rel);
 	}
-	// Clicks between capture updates accumulate in either direction.
-	int consumeTargetSteps()
-	{
-		return target_steps.exchange(0, std::memory_order_relaxed);
-	}
+	std::optional<TargetStep> consumeTargetStep(bool suspended);
 	bool closed() const
 	{
 		return stop_requested.load(std::memory_order_relaxed);
@@ -110,6 +108,7 @@ private:
 	void run();
 	void render() noexcept;
 	void render_frame();
+	int minimum_window_width() const;
 	int measure_message_height(const std::wstring &message, int width);
 	void update_zoom(int pointer_x);
 	void finish_zoom_drag(bool apply);
@@ -117,6 +116,9 @@ private:
 	void finish_splitter_drag();
 	void update_window_drag(POINT screen_point) noexcept;
 	void finish_window_drag();
+	void press_target(HWND hwnd, TargetStep step);
+	void release_target();
+	void target_frame_presented(std::chrono::steady_clock::time_point snapshot);
 	bool copy_screenshot();
 	bool prepare_render_target(int width, int height);
 	void release_render_target();
@@ -129,13 +131,18 @@ private:
 
 	std::atomic_bool stop_requested{false};
 	std::atomic_bool reset_requested{false};
-	std::atomic_int target_steps{0};
 	std::atomic<CaptureMode> mode{CaptureMode::Npcap};
 	std::atomic<HWND> window{nullptr};
 	HWND button_window = nullptr; // owned popup, used while locked
-	HWND cycle_window = nullptr;  // owned popup for the target-cycle button, used while locked
 	bool cycle_visible = false;
+	HWND target_capture = nullptr;
 	std::mutex mutex;
+	// Clicks preserve their order. A held button never queues future steps.
+	std::deque<TargetStep> target_clicks;
+	std::optional<TargetStep> held_target;
+	std::chrono::steady_clock::time_point target_pressed_at{};
+	std::chrono::steady_clock::time_point target_repeat_at{};
+	std::optional<std::chrono::steady_clock::time_point> target_step_at;
 	CombatSummary latest_summary;
 	std::chrono::steady_clock::time_point summary_updated_at;
 	std::string error_text;
@@ -147,7 +154,6 @@ private:
 	PlayerFilter player_filter = PlayerFilter::ALL;
 	double close_after = 0.0; // window-thread deadline for the close button's feedback
 	bool rendering = false;
-	int minimum_width = 0;
 	int minimum_logical_width = 0;
 	int minimum_height = 0;
 	int minimum_message_height = 0;

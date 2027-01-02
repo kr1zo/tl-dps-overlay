@@ -49,6 +49,26 @@ std::uint64_t skillGroup(std::uint64_t id)
 	return skill ? skill->group : id;
 }
 
+DamageType skillDamageType(std::uint64_t id)
+{
+	if (std::ranges::binary_search(MELEE_SKILL_IDS, id))
+	{
+		return DamageType::MELEE;
+	}
+
+	if (std::ranges::binary_search(RANGED_SKILL_IDS, id))
+	{
+		return DamageType::RANGED;
+	}
+
+	if (std::ranges::binary_search(MAGIC_SKILL_IDS, id))
+	{
+		return DamageType::MAGIC;
+	}
+
+	return DamageType::UNKNOWN;
+}
+
 SkillLabel skillLabel(std::uint64_t id, std::uint32_t traits)
 {
 	const auto *skill = find_skill(id);

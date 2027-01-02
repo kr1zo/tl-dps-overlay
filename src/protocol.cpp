@@ -381,6 +381,10 @@ std::optional<DamageEvent> decodeDirect(std::span<const std::uint8_t> body)
 		event.target_id = field->varint;
 	}
 
+	// Field 1 carries twice the TLEffectProperty UID of System_FallingDamage.
+	constexpr std::uint64_t FALLING_DAMAGE = 2ULL * 947057684;
+	event.falling = event.caster_id == event.target_id && optional_varint(fields, 1) == FALLING_DAMAGE;
+
 	if (const auto *field = findField(fields, FIELD_HIT_RESULT))
 	{
 		if (field->wire != 0)
@@ -939,7 +943,7 @@ std::optional<NpcSpawn> decodeNpcSpawn(std::span<const std::uint8_t> body)
 	return NpcSpawn{entity->varint, npc_template->varint};
 }
 
-std::optional<std::uint64_t> decodeMechanism(std::span<const std::uint8_t> body)
+std::optional<MechanismState> decodeMechanism(std::span<const std::uint8_t> body)
 {
 	std::vector<ProtoField> fields;
 
@@ -977,7 +981,7 @@ std::optional<std::uint64_t> decodeMechanism(std::span<const std::uint8_t> body)
 		return std::nullopt;
 	}
 
-	return id;
+	return MechanismState{id, state};
 }
 
 std::optional<DeathEvent> decodeDeath(std::span<const std::uint8_t> body)
@@ -1002,14 +1006,15 @@ std::optional<DeathEvent> decodeDeath(std::span<const std::uint8_t> body)
 		return std::nullopt;
 	}
 
-	DeathEvent event;
-	event.entity_id = entity->varint;
-	event.died = state->bytes.empty();
+	if (!state->bytes.empty() && !optional_nested_id(fields, DEATH_STATE_FIELD))
+	{
+		return std::nullopt;
+	}
 
-	return event;
+	return DeathEvent{entity->varint, !state->bytes.empty()};
 }
 
-std::optional<std::uint64_t> decodeKillReport(std::span<const std::uint8_t> body)
+std::optional<KillReport> decodeKillReport(std::span<const std::uint8_t> body)
 {
 	std::vector<ProtoField> fields;
 
@@ -1028,7 +1033,12 @@ std::optional<std::uint64_t> decodeKillReport(std::span<const std::uint8_t> body
 		return std::nullopt;
 	}
 
-	return victim;
+	// Player reports in qwe and tmp9 carry 5 = {1: empty bytes}, even without a direct hit.
+	const auto details = nested_fields(fields, 5);
+	const auto *state = findField(details, 1);
+	const bool player = state && state->wire == 2 && state->bytes.empty();
+
+	return KillReport{victim, player};
 }
 
 std::optional<std::uint64_t> decodeDespawn(std::span<const std::uint8_t> body)

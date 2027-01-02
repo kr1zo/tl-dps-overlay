@@ -1127,7 +1127,7 @@ double elapsed(Clock::time_point start)
 struct CaptureSession
 {
 	MIB_TCPROW_OWNER_PID row{};
-	dps::Decoder decoder;
+	std::shared_ptr<dps::Decoder> decoder = std::make_shared<dps::Decoder>();
 	dps::TcpStream stream;
 	std::chrono::system_clock::time_point timestamp_origin = std::chrono::system_clock::now();
 	Clock::time_point steady_origin = Clock::now();
@@ -1152,6 +1152,78 @@ struct CaptureSession
 	}
 };
 
+// Only the capture thread touches the decoders. Keep one previous fight browsable
+// without copying the shared healing and skill tables into every target's snapshot.
+class CombatDisplay
+{
+public:
+	void suspend(const std::shared_ptr<dps::Decoder> &decoder, double seconds)
+	{
+		if (decoder->hasCombat())
+		{
+			retained = decoder;
+			frozen_at = seconds;
+			refresh = true;
+		}
+	}
+
+	// Discovery must also drop buffered packets when a reset was consumed.
+	bool update(dps::Overlay &overlay, dps::Decoder *live = nullptr, double seconds = 0.0)
+	{
+		if (overlay.consumeReset())
+		{
+			if (live)
+			{
+				live->clear();
+			}
+
+			if (retained && retained.get() != live)
+			{
+				retained->clear();
+			}
+
+			retained.reset();
+			overlay.update({});
+			return true;
+		}
+
+		if (live && live->hasCombat())
+		{
+			retained.reset();
+
+			if (const auto step = overlay.consumeTargetStep(false))
+			{
+				live->cycle_target(*step);
+			}
+
+			overlay.update(live->summary(seconds));
+		} else if (retained)
+		{
+			if (const auto step = overlay.consumeTargetStep(true))
+			{
+				retained->cycle_target(*step);
+				refresh = true;
+			}
+
+			if (refresh)
+			{
+				overlay.update(retained->summary(frozen_at, false));
+				refresh = false;
+			}
+		} else
+		{
+			overlay.update({});
+		}
+
+		return false;
+	}
+
+private:
+	std::shared_ptr<dps::Decoder> retained;
+	double frozen_at = 0.0;
+	bool refresh = false;
+};
+
 enum class CaptureResult
 {
 	RETRY,
@@ -1159,7 +1231,7 @@ enum class CaptureResult
 	DISCONNECTED,
 };
 
-std::optional<dps::DetectedConnection> discover_connection(dps::PacketSource &source, const std::vector<MIB_TCPROW_OWNER_PID> &rows, dps::CaptureMode mode, Clock::time_point start, dps::Overlay &overlay, dps::CombatSummary &previous)
+std::optional<dps::DetectedConnection> discover_connection(dps::PacketSource &source, const std::vector<MIB_TCPROW_OWNER_PID> &rows, dps::CaptureMode mode, Clock::time_point start, dps::Overlay &overlay, CombatDisplay &display)
 {
 	std::vector<dps::Connection> endpoints;
 
@@ -1195,13 +1267,11 @@ std::optional<dps::DetectedConnection> discover_connection(dps::PacketSource &so
 
 		if (now >= next_repaint)
 		{
-			if (overlay.consumeReset())
+			if (display.update(overlay))
 			{
-				previous = {};
 				discovery.clear();
 			}
 
-			overlay.update(previous);
 			next_repaint = now + REPAINT_EVERY;
 		}
 	}
@@ -1209,9 +1279,9 @@ std::optional<dps::DetectedConnection> discover_connection(dps::PacketSource &so
 	return std::nullopt;
 }
 
-CaptureResult decode_connection(dps::PacketSource &source, const dps::Connection &endpoint, dps::CaptureMode mode, Clock::time_point start, CaptureSession &session, dps::Overlay &overlay, dps::CombatSummary &previous, MessageLog &messages, RawPacketLog &raw, std::vector<BufferedPacket> buffered = {})
+CaptureResult decode_connection(dps::PacketSource &source, const dps::Connection &endpoint, dps::CaptureMode mode, Clock::time_point start, CaptureSession &session, dps::Overlay &overlay, CombatDisplay &display, MessageLog &messages, RawPacketLog &raw, std::vector<BufferedPacket> buffered = {})
 {
-	auto &decoder = session.decoder;
+	auto &decoder = *session.decoder;
 	auto &stream = session.stream;
 	stream.restart();
 	dps::FrameDecoder frames;
@@ -1316,17 +1386,13 @@ CaptureResult decode_connection(dps::PacketSource &source, const dps::Connection
 
 							if (had_combat && !decoder.hasCombat())
 							{
-								previous = {};
+								display = {};
 							}
 						} catch (...)
 						{
-							// A full combat or name table would fail again if retained.
-							if (auto summary = decoder.summary(seconds, false); summary.started)
-							{
-								previous = std::move(summary);
-							}
-
-							decoder = {};
+							// Keep the failed decoder for browsing only. Never feed it more packets.
+							display.suspend(session.decoder, seconds);
+							session.decoder = std::make_shared<dps::Decoder>();
 							throw;
 						}
 					}
@@ -1367,18 +1433,7 @@ CaptureResult decode_connection(dps::PacketSource &source, const dps::Connection
 		{
 			show_recording_errors(messages, raw, overlay);
 
-			// Manual reset: drop the in-flight combat and the retained snapshot
-			// so the meter clears until the next hit.
-			if (overlay.consumeReset())
-			{
-				decoder.clear();
-				previous = {};
-			}
-
-			decoder.cycle_target(overlay.consumeTargetSteps());
-
-			const auto summary = decoded ? decoder.summary(elapsed(start)) : dps::CombatSummary{};
-			overlay.update(summary.started ? summary : previous);
+			display.update(overlay, decoded ? &decoder : nullptr, elapsed(start));
 			next_repaint = now + REPAINT_EVERY;
 		}
 
@@ -1406,7 +1461,7 @@ int run(const Options &options, dps::Overlay &overlay)
 	MessageLog messages(options.messages);
 	RawPacketLog raw(options.raw);
 	Winsock winsock;
-	dps::CombatSummary last_summary;
+	CombatDisplay display;
 	std::optional<CaptureSession> session;
 	const auto start = Clock::now();
 	const auto configure_raw_firewall = [&]() {
@@ -1435,24 +1490,14 @@ int run(const Options &options, dps::Overlay &overlay)
 
 	while (!overlay.closed())
 	{
-		// A reset between capture attempts must also clear the suspended combat.
-		if (overlay.consumeReset())
-		{
-			if (session)
-			{
-				session->decoder.clear();
-			}
-
-			last_summary = {};
-			overlay.update(last_summary);
-		}
+		display.update(overlay);
 
 		// Mode switch: rebuild the source with the new backend on this pass.
 		if (const dps::CaptureMode current_mode = overlay.captureMode(); current_mode != active_mode)
 		{
 			active_mode = current_mode;
 			session.reset();
-			last_summary = {};
+			display = {};
 			overlay.clearError(RAW_NO_TRAFFIC_MESSAGE);
 
 			if (active_mode == dps::CaptureMode::RawSocket)
@@ -1460,7 +1505,7 @@ int run(const Options &options, dps::Overlay &overlay)
 				configure_raw_firewall();
 			}
 
-			overlay.update(last_summary);
+			overlay.update({});
 		}
 
 		auto result = CaptureResult::RETRY;
@@ -1532,7 +1577,7 @@ int run(const Options &options, dps::Overlay &overlay)
 					DiscoverySources source(rows, active_mode, messages);
 					messages.captureEvent("begin", active_mode == dps::CaptureMode::RawSocket ? "raw socket" : "npcap");
 					CaptureSession detected_session;
-					auto detected = discover_connection(source, rows, active_mode, start, overlay, last_summary);
+					auto detected = discover_connection(source, rows, active_mode, start, overlay, display);
 
 					if (detected)
 					{
@@ -1541,7 +1586,7 @@ int run(const Options &options, dps::Overlay &overlay)
 						const auto endpoint = make_endpoint(session->row);
 						source.select(endpoint.local);
 						messages.captureEvent("detected", "Game protocol confirmed: remote TCP port " + std::to_string(endpoint.remote_port) + ", local port " + std::to_string(endpoint.local_port));
-						result = decode_connection(source, endpoint, active_mode, start, *session, overlay, last_summary, messages, raw, std::move(detected->packets));
+						result = decode_connection(source, endpoint, active_mode, start, *session, overlay, display, messages, raw, std::move(detected->packets));
 					}
 				} else if (active_mode == dps::CaptureMode::RawSocket)
 				{
@@ -1549,13 +1594,13 @@ int run(const Options &options, dps::Overlay &overlay)
 					enable_raw_capture(socket.value, session->row);
 					RawSocketSource source(socket.value);
 					messages.captureEvent("begin", "raw socket");
-					result = decode_connection(source, make_endpoint(session->row), active_mode, start, *session, overlay, last_summary, messages, raw);
+					result = decode_connection(source, make_endpoint(session->row), active_mode, start, *session, overlay, display, messages, raw);
 					disable_capture(socket.value);
 				} else
 				{
 					auto source = dps::openNpcap(make_endpoint(session->row));
 					messages.captureEvent("begin", "npcap");
-					result = decode_connection(*source, make_endpoint(session->row), active_mode, start, *session, overlay, last_summary, messages, raw);
+					result = decode_connection(*source, make_endpoint(session->row), active_mode, start, *session, overlay, display, messages, raw);
 				}
 
 				const auto end_reason = result == CaptureResult::DISCONNECTED ? "connection closed" : overlay.closed() ? "overlay closed"
@@ -1600,12 +1645,8 @@ int run(const Options &options, dps::Overlay &overlay)
 
 		if (session)
 		{
-			session->decoder.interruptRecovery();
-
-			if (auto summary = session->decoder.summary(elapsed(start), false); summary.started)
-			{
-				last_summary = std::move(summary);
-			}
+			session->decoder->interruptRecovery();
+			display.suspend(session->decoder, elapsed(start));
 
 			if (result == CaptureResult::DISCONNECTED)
 			{
@@ -1614,10 +1655,10 @@ int run(const Options &options, dps::Overlay &overlay)
 		}
 
 		show_recording_errors(messages, raw, overlay);
-		overlay.update(last_summary);
 
 		for (int i = 0; i < 10 && !overlay.closed(); ++i)
 		{
+			display.update(overlay);
 			Sleep(100);
 		}
 	}

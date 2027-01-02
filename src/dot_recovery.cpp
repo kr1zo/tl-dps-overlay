@@ -34,6 +34,7 @@ void DotRecovery::interrupt()
 	batch_loss = 0;
 	total_rate = 0;
 	active.clear();
+	ambiguous_rate = 0;
 	increase = 0;
 	decrease.reset();
 	removal.reset();
@@ -56,6 +57,12 @@ void DotRecovery::resolveSource(CasterKey caster)
 	if (decrease && decrease->caster == anonymous)
 	{
 		decrease->caster = caster;
+	}
+
+	// A profile can arrive between removal and the matching rate drop in the same update.
+	if (removal && removal_caster == anonymous)
+	{
+		removal_caster = caster;
 	}
 
 	auto it = estimates.lower_bound({anonymous, 0});
@@ -174,7 +181,11 @@ double DotRecovery::pending(double seconds, double observed, std::uint64_t credi
 
 	for (const auto &part : active)
 	{
-		include(part);
+		// Without an instance ID the loss is already unassigned, even if the stream stops here.
+		if (part.rate != ambiguous_rate)
+		{
+			include(part);
+		}
 	}
 
 	return std::max(0.0, observed - static_cast<double>(credited));
@@ -292,8 +303,37 @@ void DotRecovery::settle(const Contribution &part)
 	}
 }
 
+std::optional<DotRecovery::Contribution> DotRecovery::take_candidate(const EffectEvent &event, CasterKey caster, std::uint64_t instance)
+{
+	const auto found = std::find_if(active.begin(), active.end(), [&](const auto &part) {
+		const auto &owner = part.owner;
+		const bool same_source = part.caster == caster && owner.caster_id == event.caster_id;
+
+		return same_source && part.rate == ambiguous_rate && owner.instance == instance && owner.target_id == event.target_id && owner.effect_id == event.effect_id;
+	});
+
+	if (found == active.end())
+	{
+		return {};
+	}
+
+	const auto confirmed = *found;
+	active.erase(found);
+	ambiguous_rate = 0;
+
+	return confirmed;
+}
+
 void DotRecovery::finish_change()
 {
+	if (ambiguous_rate)
+	{
+		std::erase_if(active, [&](const auto &part) {
+			return part.rate == ambiguous_rate;
+		});
+		ambiguous_rate = 0;
+	}
+
 	if (removal)
 	{
 		std::erase_if(active, [&](const auto &part) {
@@ -358,6 +398,13 @@ void DotRecovery::effect(const EffectEvent &event, CasterKey caster, bool remove
 	{
 		double phase = TICK_TOLERANCE;
 
+		if (ambiguous_rate)
+		{
+			// A later removal cannot identify an earlier rate change. Only the
+			// adjacent replacement names the previous instance of this update.
+			decrease = take_candidate(event, caster, event.previous);
+		}
+
 		if (decrease && event.previous == decrease->owner.instance)
 		{
 			// A replacement from the same cast continues the clock. A recast starts a new one.
@@ -373,7 +420,7 @@ void DotRecovery::effect(const EffectEvent &event, CasterKey caster, bool remove
 		}
 
 		// A timed marker can coincide with a rate change without causing it.
-		if (!decrease && active.size() < MAX_ACTIVE && event.caster_id != event.target_id && !isNonDamageEffect(event.effect_id) && !isNpcSkill(event.skill_id))
+		if (!decrease && !ambiguous_rate && active.size() < MAX_ACTIVE && event.caster_id != event.target_id && !isNonDamageEffect(event.effect_id) && !isNpcSkill(event.skill_id))
 		{
 			active.push_back({event, caster, increase, phase});
 		}
@@ -384,6 +431,7 @@ void DotRecovery::effect(const EffectEvent &event, CasterKey caster, bool remove
 	if (removed)
 	{
 		removal = event;
+		removal_caster = caster;
 		removal_time = seconds;
 	} else if (event.previous && event.previous != event.instance)
 	{
@@ -398,7 +446,7 @@ void DotRecovery::finish(double seconds)
 {
 	// A kill clears all rates at once. Only a complete, unambiguous set of
 	// contributions can be confirmed by the following per-instance removals.
-	if (!last_hp || seconds < last_time || seconds - last_time > MAX_SAMPLE_GAP || active.empty() || increase || decrease || removal)
+	if (!last_hp || seconds < last_time || seconds - last_time > MAX_SAMPLE_GAP || active.empty() || increase || decrease || ambiguous_rate || removal)
 	{
 		interrupt();
 		return;
@@ -482,7 +530,20 @@ void DotRecovery::change_rate(std::uint64_t rate)
 		};
 		const auto found = std::find_if(active.begin(), active.end(), matches);
 
-		if (found != active.end() && std::count_if(active.begin(), active.end(), matches) == 1)
+		if (found != active.end() && std::count_if(active.begin(), active.end(), matches) > 1)
+		{
+			ambiguous_rate = delta;
+
+			if (removal)
+			{
+				if (const auto removed = take_candidate(*removal, removal_caster, removal->instance))
+				{
+					settle(*removed);
+				}
+
+				finish_change();
+			}
+		} else if (found != active.end())
 		{
 			const auto &owner = found->owner;
 
@@ -501,8 +562,7 @@ void DotRecovery::change_rate(std::uint64_t rate)
 		} else
 		{
 			// A capture may start with unbound effects. Only keep contributions
-			// which still fit the new total after discarding ambiguous matches.
-			std::erase_if(active, matches);
+			// which still fit the new total.
 			std::uint64_t known = 0;
 
 			for (const auto &part : active)
@@ -575,7 +635,8 @@ void DotRecovery::observe(std::uint64_t hp, std::uint64_t passed, double seconds
 	}
 
 	const bool follows_removal = removal && seconds == removal_time && rate && *rate < total_rate;
-	const bool follows_decrease = decrease && elapsed == 0 && rate && *rate > total_rate && !increase;
+	const bool can_replace = decrease || (ambiguous_rate && last_hp == hp);
+	const bool follows_decrease = can_replace && elapsed == 0 && rate && *rate > total_rate && !increase;
 
 	if (!follows_removal && !follows_decrease)
 	{

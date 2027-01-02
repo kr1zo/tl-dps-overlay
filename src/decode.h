@@ -1,7 +1,9 @@
 #pragma once
 
 #include "dot_recovery.h"
+#include "npc_names.h"
 #include "protocol.h"
+#include "skills.h"
 
 #include <cstdint>
 #include <deque>
@@ -10,6 +12,7 @@
 #include <set>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace dps
@@ -73,6 +76,19 @@ struct SkillStat
 	}
 };
 
+struct IncomingHit
+{
+	std::uint64_t damage;
+	bool killing_blow = false;
+	bool falling = false;
+	std::uint64_t order = 0; // Preserve packet order when a late profile merges two histories.
+	double elapsed = 0.0;
+	std::uint64_t attacker_id = 0;
+	std::string attacker_name;
+	NpcRank attacker_rank = NpcRank::OTHER;
+	DamageType damage_type = DamageType::UNKNOWN;
+};
+
 // One player's contribution within the current combat.
 struct CasterStat: HitStats
 {
@@ -80,6 +96,7 @@ struct CasterStat: HitStats
 	std::uint64_t periodic_damage = 0; // explicit ticks and recovered damage
 	std::uint64_t healing = 0;		   // shared healing since the last healing/combat reset
 	double last_hit = 0.0;			   // stream seconds of this caster's latest hit
+	double record_seconds = -1.0;	   // The first hit sets a baseline, even between two snapshots.
 	double active_seconds = 0.0;	   // own accumulated time; summaries include up to 5 s after the last hit
 	double clock_last_hit = 0.0;
 	bool clock_running = false;
@@ -91,6 +108,7 @@ struct CasterStat: HitStats
 	bool stopped = false;
 	Charge charge = Charge::UNKNOWN; // equipment at snapshot time, independent of the target
 	Affiliation affiliation = Affiliation::UNKNOWN;
+	std::vector<IncomingHit> incoming_hits;
 
 	std::vector<SkillStat> skills;
 	void addSkill(const SkillStat &skill);
@@ -101,6 +119,7 @@ struct DeathMark
 {
 	CasterKey caster;			 // preserve the row's owner when the entity ID is reused
 	std::uint64_t target_hp = 0; // followed target's HP at the moment of death
+	double seconds = 0.0;		 // Stream time survives reordering and late character identification.
 };
 
 // an unordered pair because swapping active weapons can switch slots
@@ -129,6 +148,12 @@ struct DefenseIndicator
 	double remaining = 0.0;
 };
 
+struct TargetStep
+{
+	bool forward;
+	bool ranked_only;
+};
+
 // Aggregated view of the current (or most recent retained) combat.
 struct CombatSummary
 {
@@ -143,9 +168,10 @@ struct CombatSummary
 	// Sum of shared healing since its last reset: the denominator
 	// for each caster's healing share.
 	std::uint64_t total_healing = 0;
-	// Number of targets in the current combat roster. The overlay shows its
-	// cycle button only when there is more than one.
+	// One-based position in the same ID order as cycle_target, or zero without a target.
+	std::size_t target_position = 0;
 	std::size_t target_count = 0;
+	bool suspended = false; // Browsing a retained combat at the time capture stopped.
 	// Attackers of this target plus current healers, keyed by identity.
 	// Players who never hit this target have zero damage and DPS.
 	std::map<CasterKey, CasterStat> casters;
@@ -157,6 +183,7 @@ struct CombatSummary
 	std::map<CasterKey, DefenseIndicator> caster_defenses;
 	// Player deaths on the followed target, with that target's HP at each death.
 	std::vector<DeathMark> death_marks;
+	double snapshot_seconds = 0.0; // Same stream clock as the marks, including idle time.
 	// mid-session captures can miss the local player ID, so hits select the target
 	std::uint64_t target_id = 0;
 	std::uint64_t target_hp = 0;
@@ -165,6 +192,7 @@ struct CombatSummary
 	bool target_max_hp_exact = false;
 	// Localized NPC template name. Empty keeps the combat ID visible.
 	std::string target_name;
+	NpcRank target_rank = NpcRank::OTHER;
 	// Q presence is separate from its internal countdown when no duration was sent.
 	bool target_q_attack = false;
 	double target_cast_remaining = 0.0;
@@ -188,18 +216,21 @@ public:
 	// A suspended capture displays the retained combat with stale rows and no countdown.
 	CombatSummary summary(double seconds, bool receiving = true) const;
 
-	// Signed steps in entity ID order. Only the displayed target changes.
-	void cycle_target(int steps = 1);
+	// One step in entity ID order. Only the displayed target changes.
+	void cycle_target(TargetStep step);
 
 private:
 	// The target the summary should display: the manual pin while its target is
 	// still in the roster, otherwise the auto target (last-hit hold).
 	std::uint64_t shown_target() const;
+	bool is_ranked_target(std::uint64_t entity_id) const;
 	void reset_combat(double seconds);
 	void reset_healing(double seconds);
 	CasterKey caster_key(std::uint64_t entity_id) const;
 	void remember_name(std::uint64_t char_id, std::string name);
 	void remember_entity(std::uint64_t entity_id, std::uint64_t char_id, double seconds);
+	void resolve_healing(CasterKey current, double seconds);
+	void resolve_damage(CasterKey current, double seconds);
 	void remember_player(std::uint64_t entity_id);
 	enum class NpcKind
 	{
@@ -210,6 +241,7 @@ private:
 	{
 		NpcKind kind;
 		std::uint64_t template_id = 0;
+		std::string_view mechanism_name; // Points into the embedded catalog.
 	};
 	void remember_npc(std::uint64_t entity_id, double seconds, NpcInfo npc);
 	void discard_target(std::uint64_t entity_id);
@@ -229,8 +261,11 @@ private:
 	void finish_target(std::uint64_t entity_id, double seconds);
 	// Matches the summary's roster: this target's attackers plus current healers.
 	bool is_listed_caster(const CasterKey &caster, const std::map<CasterKey, CasterStat> &damage_casters) const;
+	bool is_player_victim(std::uint64_t entity_id) const;
+	void record_incoming(std::uint64_t entity_id, IncomingHit hit, std::uint64_t skill_id, double seconds);
+	double incoming_elapsed(double seconds) const;
 	// Records a death on every target whose list includes this player.
-	void record_death(std::uint64_t entity_id);
+	void record_death(std::uint64_t entity_id, double seconds);
 	void record_clock_stop(std::uint64_t target_id, const CasterKey &key, double seconds);
 	void rebuild_caster_clock(std::uint64_t target_id, const CasterKey &key);
 	double healing_combat_seconds(double seconds) const;
@@ -303,6 +338,9 @@ private:
 	// Value: revival/new action observed; the next direct hit can resume the row.
 	// In-flight hits and lingering effects alone cannot revive a dead player.
 	std::map<CasterKey, bool> dead_casters;
+	// Incoming damage follows the player across targets and revivals.
+	std::map<CasterKey, std::vector<IncomingHit>> incoming_history;
+	std::uint64_t incoming_order = 0;
 	struct DefenseState
 	{
 		DefensePhase phase = DefensePhase::ACTIVE;
@@ -364,6 +402,8 @@ private:
 		bool combat_was_idle = false; // retained across DoT until that first known HP
 		TargetClock clock;
 		std::map<CasterKey, CasterStat> casters;
+		// DoT evidence stays with the original entity even when its player's row moves.
+		std::map<CasterKey, CasterKey> damage_sources;
 		// Keep stop boundaries when late profiles merge two identities.
 		std::vector<TimingEvent> timing;
 		// Deaths of this target's casters, for the HP-bar timeline markers.
@@ -379,13 +419,13 @@ private:
 		// End of the announced ability window; zero means no duration was sent.
 		double cast_end = 0.0;
 	};
-	void recover_damage(CombatSummary &result, const DotRecovery &recovery, double seconds) const;
+	void recover_damage(CombatSummary &result, const TargetStat &target, double seconds) const;
 	void update_target_hp(std::uint64_t target_id, TargetStat &target, std::uint64_t hp);
 	std::map<std::uint64_t, TargetStat> targets;
 	// The entity id of the most recent damage event: the mob the player is
 	// hitting now. Reset with the combat so a stale target never survives.
 	std::uint64_t current_target_id = 0;
-	// Manual display override set by the cycle button; 0 = follow current_target_id.
+	// Manual display override set by the target arrows; 0 = follow current_target_id.
 	std::uint64_t pinned_target = 0;
 };
 

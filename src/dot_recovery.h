@@ -80,6 +80,7 @@ private:
 
 	void confirm_removal(const EffectEvent &event, CasterKey caster, double seconds);
 	void change_rate(std::uint64_t rate);
+	std::optional<Contribution> take_candidate(const EffectEvent &event, CasterKey caster, std::uint64_t instance);
 	double matching_tick_damage(std::uint64_t loss, double elapsed) const;
 	void settle(const Contribution &part);
 	void finish_change();
@@ -95,8 +96,11 @@ private:
 
 	// Same-timestamp order: remove -> decrease, or decrease -> increase -> replace.
 	std::optional<EffectEvent> removal;
+	CasterKey removal_caster;
 	double removal_time = 0.0;
 	std::optional<Contribution> decrease;
+	// Equal rates can only be distinguished by an instance in the same update.
+	std::uint64_t ambiguous_rate = 0;
 	std::uint64_t increase = 0;
 
 	// A real tick supersedes all estimates of this caster/effect, even if it arrives late.

@@ -44,7 +44,7 @@ target_link_libraries(decoder PUBLIC packet)
 
 add_executable(tl-dps-overlay WIN32 src/main.cpp src/overlay.cpp src/firewall.cpp src/npcap.cpp resources/resources.rc resources/overlay.manifest)
 target_include_directories(tl-dps-overlay PRIVATE resources)
-target_link_libraries(tl-dps-overlay PRIVATE packet decoder ws2_32 iphlpapi advapi32 user32 gdi32 gdiplus shell32 ole32 oleaut32)
+target_link_libraries(tl-dps-overlay PRIVATE packet decoder ws2_32 iphlpapi advapi32 user32 gdi32 gdiplus shell32 ole32 oleaut32 windowscodecs)
 
 target_link_options(tl-dps-overlay PRIVATE "/MANIFESTUAC:level='requireAdministrator' uiAccess='false'")
 

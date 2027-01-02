@@ -3,6 +3,7 @@
 #include <wrl/client.h>
 
 #include "firewall.h"
+#include "com_apartment.h"
 
 #include <string>
 #include <string_view>
@@ -14,19 +15,6 @@ namespace
 {
 using Microsoft::WRL::ComPtr;
 constexpr long CAPTURE_PROFILES = NET_FW_PROFILE2_DOMAIN | NET_FW_PROFILE2_PRIVATE | NET_FW_PROFILE2_PUBLIC;
-
-struct ComApartment
-{
-	HRESULT result = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-
-	~ComApartment()
-	{
-		if (SUCCEEDED(result))
-		{
-			CoUninitialize();
-		}
-	}
-};
 
 struct Bstr
 {

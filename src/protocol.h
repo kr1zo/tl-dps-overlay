@@ -6,6 +6,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace dps
@@ -67,8 +68,7 @@ inline constexpr std::uint16_t NPC_SPAWN_TAG = 0x6f68;
 // Field object state: the object ID is distinct from its optional operator.
 inline constexpr std::uint16_t OBJECT_STATE_TAG = 0x6f7c;
 
-// Entity death/respawn. Field 1 is the combat entity id; field 2 is empty on
-// death and carries a nested {1: respawn_id} on respawn.
+// An empty state also occurs on living players. Only a combat result confirms a kill.
 inline constexpr std::uint16_t DEATH_TAG = 0x6f52;
 inline constexpr std::uint16_t KILL_REPORT_TAG = 0x6f55;
 
@@ -91,8 +91,7 @@ inline constexpr std::uint32_t FIELD_DAMAGE = 5; // nested {1: value}, total/raw
 inline constexpr std::uint32_t FIELD_HEALTH = 9; // nested {1: hp}, x2 units
 // Hit outcome does not identify a player: mobs can also evade (result 9).
 inline constexpr std::uint32_t FIELD_HIT_RESULT = 6; // varint
-// Set (1) on a killing blow. This is the only reliable death signal for the
-// local player: their own death is not echoed back as a 0x6f52 record.
+// Set (1) on a killing blow, including the local player's fall.
 inline constexpr std::uint32_t FIELD_KILLED = 7; // varint
 inline constexpr std::uint32_t FIELD_HEAVY = 19; // nonzero flag, not a damage multiplier
 
@@ -158,7 +157,7 @@ inline constexpr std::uint32_t DIALOGUE_KEY_FIELD = 2;
 
 // Field numbers of a death/respawn record (0x6f52).
 inline constexpr std::uint32_t DEATH_ENTITY_FIELD = 1; // varint: combat entity id
-inline constexpr std::uint32_t DEATH_STATE_FIELD = 2;  // wire 2: empty = died
+inline constexpr std::uint32_t DEATH_STATE_FIELD = 2;  // wire 2: empty or {1: respawn_id}
 
 // Field numbers of a zone-transition record (0x7a6c).
 inline constexpr std::uint32_t ZONE_OLD_FIELD = 2; // varint: previous zone hash
@@ -183,6 +182,7 @@ struct DamageEvent
 	std::uint64_t hit_result = 0; // field 6
 	bool killed = false;		  // field 7 (1 = this hit killed the target)
 	bool heavy = false;			  // field 19; damage already includes the amplification
+	bool falling = false;
 
 	bool isCritical() const
 	{
@@ -290,12 +290,22 @@ struct NpcSpawn
 	std::uint64_t template_id = 0;
 };
 
-// A death/respawn event. `died` is true when field 2 is an empty string (the
-// entity was removed from the world) and false when it carries the respawn id.
+struct MechanismState
+{
+	std::uint64_t entity_id;
+	std::string_view state; // Borrows the message body.
+};
+
 struct DeathEvent
 {
 	std::uint64_t entity_id = 0;
-	bool died = false;
+	bool respawned = false;
+};
+
+struct KillReport
+{
+	std::uint64_t victim = 0;
+	bool player = false;
 };
 
 // Decodes a 0x4a7f result, including outcomes without damage (no field 5).
@@ -332,14 +342,14 @@ std::optional<std::uint64_t> decodeNpcSpeaker(std::span<const std::uint8_t> body
 
 // Requires a nonzero combat ID and matching nonzero template fields.
 std::optional<NpcSpawn> decodeNpcSpawn(std::span<const std::uint8_t> body);
-std::optional<std::uint64_t> decodeMechanism(std::span<const std::uint8_t> body);
+std::optional<MechanismState> decodeMechanism(std::span<const std::uint8_t> body);
 
 // Decodes a 0x6f52 body. Returns nullopt when the entity id or the state field
 // is missing.
 std::optional<DeathEvent> decodeDeath(std::span<const std::uint8_t> body);
 
 // A kill report identifies the victim but contributes no additional damage.
-std::optional<std::uint64_t> decodeKillReport(std::span<const std::uint8_t> body);
+std::optional<KillReport> decodeKillReport(std::span<const std::uint8_t> body);
 // Only {1: entity, 2: 1} can stop a caster without marking a death.
 std::optional<std::uint64_t> decodeDespawn(std::span<const std::uint8_t> body);
 
